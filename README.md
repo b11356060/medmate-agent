@@ -1,0 +1,79 @@
+# 用藥與保健品智慧管家 MedMate Agent
+
+> 透過 LINE 提醒長輩與忙碌上班族按時服藥，並以「分級權限」確認服藥真的發生的 AI Agent。
+
+![status](https://img.shields.io/badge/status-開發中-orange) ![python](https://img.shields.io/badge/python-3.11+-blue) ![license](https://img.shields.io/badge/license-MIT-green)
+
+## 為什麼做這個
+
+長期服藥的人常遇到兩個問題：**忘記吃**，或是**忘記剛剛有沒有吃**而重複服藥。傳統鬧鐘只能提醒，無法確認使用者是否真的吃了藥。
+
+本專案是一個在 LINE 上運作的 AI Agent：
+
+- 用自然語言或語音登錄藥物（「明天早上八點吃一顆維他命C」）
+- 到時間自動提醒，並偵測一小時內的重複服藥
+- 依使用者同意開放的**權限等級**，用拍照、鏡頭或藥盒事件確認服藥
+- 漏吃時逐級通知家屬
+
+## 權限分級
+
+| 等級 | 開放權限 | 確認方式 |
+| --- | --- | --- |
+| L0 基本 | LINE 文字／語音 | 使用者自行回報 |
+| L1 拍照確認 | 手機相機（LINE LIFF） | 上傳照片，由 AI 辨識藥物 |
+| L2 鏡頭監控 | 筆電鏡頭（僅服藥時段） | MediaPipe 辨識服藥動作 |
+| L3 感測＋通報 | 藥盒事件（目前以軟體模擬）、家屬通知 | 多重訊號交叉比對 |
+
+影像只在使用者裝置端處理，後端只儲存「已服藥／未服藥」與信心分數，不儲存任何影像。
+
+## 系統架構
+
+```
+長者 LINE ─┐                         ┌─ Gemini API（解析文字、語音、照片）
+LIFF 拍照頁 ┼─► FastAPI 後端 ─────────┤
+筆電鏡頭程式 ┤    ├ Webhook 接收        └─ SQLite（排程、服藥紀錄）
+模擬藥盒按鈕 ┘    ├ Agent 核心（LLM 判斷意圖、呼叫 Skill）
+家屬 LINE ◄────── ├ Skills（建檔、確認、查詢、通報）
+                  └ APScheduler（定時提醒、逾時升級）
+```
+
+## 技術
+
+Python · FastAPI · LINE Messaging API（line-bot-sdk v3）· Google Gemini API · SQLite / SQLAlchemy · APScheduler · MediaPipe · ngrok
+
+## 開發進度
+
+- [x] 第 1 週：LINE echo bot、Gemini 金鑰測試
+- [ ] 第 2–4 週：MVP（意圖解析、定時提醒與確認、狀態查詢、重複服藥檢查）
+- [ ] 第 5–6 週：藥袋拍照建檔、LIFF 拍照確認、家屬綁定與逐級通報
+- [ ] 第 7–8 週：鏡頭動作辨識、模擬藥盒、交叉比對
+- [ ] 第 9–10 週：指標實測與報告
+
+## 在自己電腦上執行
+
+1. 安裝 Python 3.11+ 與 [ngrok](https://ngrok.com/)
+2. 安裝套件：
+   ```bash
+   pip install -r requirements.txt
+   ```
+3. 複製 `.env.example` 為 `.env`，填入 LINE Channel secret、Channel access token 與 Gemini API 金鑰
+4. 測試 Gemini：
+   ```bash
+   python test_gemini.py
+   ```
+5. 啟動伺服器，並在另一個終端機開 ngrok：
+   ```bash
+   uvicorn main:app --reload --port 8000
+   ngrok http 8000
+   ```
+6. 在 LINE Developers 將 Webhook URL 設為 `https://<你的 ngrok 網址>/callback`
+
+## 安全與限制
+
+- 本專案是**服藥提醒工具，不提供醫療診斷或劑量建議**；身體不適時一律建議諮詢醫師或藥師。
+- 測試資料皆為假資料。請勿將真實病歷或個人健康資料放入本專案或上傳至 GitHub。
+- 鏡頭辨識可能被「假裝吃藥」騙過，因此設計上以多重訊號交叉比對，並在信心不足時交由人工確認。
+
+## 授權
+
+MIT License
