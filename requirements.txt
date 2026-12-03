@@ -3,3 +3,5 @@ uvicorn
 line-bot-sdk>=3
 python-dotenv
 google-genai
+sqlalchemy>=2
+tzdata

@@ -14,6 +14,7 @@
 - 到時間自動提醒，並偵測一小時內的重複服藥
 - 依使用者同意開放的**權限等級**，用拍照、鏡頭或藥盒事件確認服藥
 - 漏吃時逐級通知家屬
+- 家屬可在網頁儀表板查看服藥紀錄與完成率
 
 ## 權限分級
 
@@ -33,19 +34,20 @@
 LIFF 拍照頁 ┼─► FastAPI 後端 ─────────┤
 筆電鏡頭程式 ┤    ├ Webhook 接收        └─ SQLite（排程、服藥紀錄）
 模擬藥盒按鈕 ┘    ├ Agent 核心（LLM 判斷意圖、呼叫 Skill）
-家屬 LINE ◄────── ├ Skills（建檔、確認、查詢、通報）
+家屬 LINE＋網頁 ◄─ ├ Skills（建檔、確認、查詢、通報）
                   └ APScheduler（定時提醒、逾時升級）
 ```
 
 ## 技術
 
-Python · FastAPI · LINE Messaging API（line-bot-sdk v3）· Google Gemini API · SQLite / SQLAlchemy · APScheduler · MediaPipe · ngrok
+Python · FastAPI · LINE Messaging API（line-bot-sdk v3）· Google Gemini API · SQLite / SQLAlchemy · APScheduler · LINE LIFF · Chart.js · MediaPipe · ngrok
 
 ## 開發進度
 
 - [x] 第 1 週：LINE echo bot、Gemini 金鑰測試
+- [x] 第 2 週：Gemini 解析自然語言、確認後存入 SQLite、修改與停用藥物、查詢今日用藥
 - [ ] 第 2–4 週：MVP（意圖解析、定時提醒與確認、狀態查詢、重複服藥檢查）
-- [ ] 第 5–6 週：藥袋拍照建檔、LIFF 拍照確認、家屬綁定與逐級通報
+- [ ] 第 5–6 週：藥袋拍照建檔、LIFF 拍照確認、家屬綁定與逐級通報、家屬網頁儀表板
 - [ ] 第 7–8 週：鏡頭動作辨識、模擬藥盒、交叉比對
 - [ ] 第 9–10 週：指標實測與報告
 
