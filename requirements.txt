@@ -5,3 +5,4 @@ python-dotenv
 google-genai
 sqlalchemy>=2
 tzdata
+apscheduler>=3.10,<4

@@ -1,10 +1,10 @@
 """資料庫：用 SQLite 存使用者、藥物、服藥時間與服藥紀錄。
 整個資料庫就是專案資料夾裡的 medmate.db 一個檔案（已被 .gitignore 排除）。
 """
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from sqlalchemy import (
-    Boolean, Date, DateTime, Float, ForeignKey, Integer, String, create_engine, select,
+    Boolean, Date, DateTime, Float, ForeignKey, Integer, String, create_engine, inspect, select, text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
 
@@ -53,7 +53,7 @@ class Schedule(Base):
 
 
 class DoseLog(Base):
-    """每一次「該吃藥」的紀錄。下一步做提醒時才會開始寫入。"""
+    """每一次「該吃藥」的紀錄：排程器在服藥時間前後建立，使用者打卡後改成 taken。"""
     __tablename__ = "dose_logs"
     id: Mapped[int] = mapped_column(primary_key=True)
     schedule_id: Mapped[int] = mapped_column(ForeignKey("schedules.id"))
@@ -63,10 +63,170 @@ class DoseLog(Base):
     method: Mapped[str | None] = mapped_column(String, nullable=True)  # reply/photo/camera/pillbox
     confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
     remind_count: Mapped[int] = mapped_column(Integer, default=0)
+    next_remind_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    schedule: Mapped[Schedule] = relationship()
 
 
 def init_db():
     Base.metadata.create_all(engine)
+    _migrate()
+
+
+def _migrate():
+    """舊的資料庫沒有新欄位時自動補上（SQLite 的 create_all 不會幫已存在的表加欄位）。"""
+    columns = {c["name"] for c in inspect(engine).get_columns("dose_logs")}
+    if "next_remind_at" not in columns:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE dose_logs ADD COLUMN next_remind_at DATETIME"))
+
+
+# ---------- 提醒與打卡 ----------
+
+LATE_LIMIT = timedelta(minutes=60)  # 超過服藥時間 60 分鐘還沒打卡 → 漏服
+
+
+def _log_info(log: DoseLog) -> dict:
+    med = log.schedule.medication
+    return {
+        "id": log.id, "line_user_id": med.user.line_user_id, "medication_id": med.id,
+        "name": med.name, "dose_amount": med.dose_amount, "dose_unit": med.dose_unit,
+        "due_at": log.due_at, "taken_at": log.taken_at, "status": log.status,
+    }
+
+
+def _applies_on(s: Schedule, day: date) -> bool:
+    return s.active and s.medication.active and s.start_date <= day and (s.end_date is None or s.end_date >= day)
+
+
+def ensure_dose_logs(now: datetime) -> int:
+    """替今天「還來得及提醒」的服藥時間建立紀錄（不補建伺服器沒開時錯過的）。回傳新建筆數。"""
+    day = now.date()
+    created = 0
+    with Session(engine) as session:
+        for s in session.scalars(select(Schedule).where(Schedule.active)).all():
+            if not _applies_on(s, day):
+                continue
+            h, m = map(int, s.time_of_day.split(":"))
+            due = datetime.combine(day, datetime.min.time()).replace(hour=h, minute=m)
+            if due < now - LATE_LIMIT:
+                continue
+            exists = session.scalar(select(DoseLog.id).where(DoseLog.schedule_id == s.id, DoseLog.due_at == due))
+            if exists is None:
+                session.add(DoseLog(schedule_id=s.id, due_at=due, next_remind_at=due))
+                created += 1
+        session.commit()
+    return created
+
+
+def pop_due_reminders(now: datetime, repeat_minutes: int, max_reminders: int = 2) -> list[dict]:
+    """找出現在該提醒的紀錄，並先更新提醒次數與下次提醒時間（避免重複發送）。"""
+    with Session(engine) as session:
+        logs = session.scalars(select(DoseLog).where(
+            DoseLog.status == "pending", DoseLog.next_remind_at.is_not(None), DoseLog.next_remind_at <= now,
+        )).all()
+        result = []
+        for log in logs:
+            if now - log.due_at > LATE_LIMIT:  # 太晚了就不再提醒，交給漏服判斷
+                log.next_remind_at = None
+                continue
+            log.remind_count += 1
+            log.next_remind_at = now + timedelta(minutes=repeat_minutes) if log.remind_count < max_reminders else None
+            info = _log_info(log)
+            info["remind_count"] = log.remind_count
+            result.append(info)
+        session.commit()
+        return result
+
+
+def mark_missed(now: datetime) -> list[dict]:
+    """超過時間還沒打卡的改成漏服，回傳這些紀錄（第二階段會拿來通知家屬）。"""
+    with Session(engine) as session:
+        logs = session.scalars(select(DoseLog).where(
+            DoseLog.status == "pending", DoseLog.due_at < now - LATE_LIMIT,
+        )).all()
+        for log in logs:
+            log.status = "missed"
+            log.next_remind_at = None
+        session.commit()
+        return [_log_info(log) for log in logs]
+
+
+def take_dose(log_id: int, line_user_id: str, now: datetime, method: str = "reply") -> tuple[str, dict | None]:
+    """打卡一筆紀錄。回傳 ("ok" | "already" | "notfound", 紀錄資訊)。"""
+    with Session(engine) as session:
+        log = session.get(DoseLog, log_id)
+        if log is None or log.schedule.medication.user.line_user_id != line_user_id:
+            return "notfound", None
+        if log.status == "taken":
+            return "already", _log_info(log)
+        log.status, log.taken_at, log.method, log.next_remind_at = "taken", now, method, None
+        session.commit()
+        return "ok", _log_info(log)
+
+
+def snooze_dose(log_id: int, line_user_id: str, now: datetime, minutes: int) -> dict | None:
+    with Session(engine) as session:
+        log = session.get(DoseLog, log_id)
+        if log is None or log.schedule.medication.user.line_user_id != line_user_id or log.status != "pending":
+            return None
+        log.next_remind_at = now + timedelta(minutes=minutes)
+        log.remind_count = min(log.remind_count, 1)  # 稍後會再提醒一次
+        session.commit()
+        return _log_info(log)
+
+
+def _user_logs(session: Session, line_user_id: str, start: datetime, end: datetime) -> list[DoseLog]:
+    return session.scalars(
+        select(DoseLog).join(Schedule).join(Medication).join(User)
+        .where(User.line_user_id == line_user_id, DoseLog.due_at >= start, DoseLog.due_at <= end)
+        .order_by(DoseLog.due_at)
+    ).all()
+
+
+def takeable_doses(line_user_id: str, now: datetime, name: str | None = None) -> list[dict]:
+    """使用者說「吃了」時，可以打卡的紀錄：前 3 小時到後 30 分鐘內、還沒打卡的。"""
+    with Session(engine) as session:
+        logs = _user_logs(session, line_user_id, now - timedelta(hours=3), now + timedelta(minutes=30))
+        result = [_log_info(log) for log in logs if log.status in ("pending", "missed")]
+    if name:
+        key = name.strip().lower()
+        result = [r for r in result if key in r["name"].lower() or r["name"].lower() in key]
+    return result
+
+
+def recently_taken(line_user_id: str, now: datetime, name: str | None = None, minutes: int = 60) -> list[dict]:
+    """最近 N 分鐘內已經打卡的紀錄，用來偵測重複服藥。"""
+    with Session(engine) as session:
+        logs = _user_logs(session, line_user_id, now - timedelta(hours=6), now + timedelta(minutes=30))
+        result = [_log_info(log) for log in logs
+                  if log.status == "taken" and log.taken_at and now - log.taken_at <= timedelta(minutes=minutes)]
+    if name:
+        key = name.strip().lower()
+        result = [r for r in result if key in r["name"].lower() or r["name"].lower() in key]
+    return result
+
+
+def day_status(line_user_id: str, day: date) -> list[dict]:
+    """今天每個服藥時間的狀態：taken / pending / missed / none（還沒建立紀錄）。"""
+    start = datetime.combine(day, datetime.min.time())
+    with Session(engine) as session:
+        logs = {(log.schedule_id, log.due_at.strftime("%H:%M")): log
+                for log in _user_logs(session, line_user_id, start, start + timedelta(days=1))}
+        schedules = session.scalars(
+            select(Schedule).join(Medication).join(User).where(User.line_user_id == line_user_id)
+        ).all()
+        result = []
+        for s in schedules:
+            if not _applies_on(s, day):
+                continue
+            log = logs.get((s.id, s.time_of_day))
+            m = s.medication
+            result.append({
+                "time": s.time_of_day, "name": m.name, "dose_amount": m.dose_amount, "dose_unit": m.dose_unit,
+                "status": log.status if log else "none",
+                "taken_at": log.taken_at if log else None,
+            })
+    return sorted(result, key=lambda r: (r["time"], r["name"]))
 
 
 def get_or_create_user(session: Session, line_user_id: str) -> User:
