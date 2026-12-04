@@ -53,9 +53,15 @@ app = FastAPI(lifespan=lifespan)
 DRAFTS: dict[str, dict] = {}
 DRAFT_TTL = 30 * 60  # 草稿 30 分鐘沒動就自動清除
 
+# 每位使用者最後一次寫入的動作，5 分鐘內說「取消」可以撤銷
+LAST_ACTIONS: dict[str, dict] = {}
+UNDO_WINDOW = 5 * 60
+UNDO_HINT = "\n（按錯了？5 分鐘內說「取消」可以撤銷）"
+
 TAKEN_WORDS = {"吃了", "吃過了", "我吃了", "吃好了", "已服用", "吃藥了", "我吃藥了", "吃完了"}
 YES = {"確認", "好", "對", "是", "沒錯", "ok", "OK", "Ok", "正確", "確定"}
 NO = {"取消", "不要", "算了", "不用", "錯了"}
+UNDO_WORDS = {"取消", "撤銷", "復原"}
 FIELD_QUESTIONS = {
     "name": "要吃的是什麼藥或保健品？",
     "dose_amount": "每次吃多少？（例如：一顆、半錠）",
@@ -178,6 +184,15 @@ def set_pending(user_id: str, **fields):
     DRAFTS[user_id] = {"ts": time.time(), **fields}
 
 
+REPEAT_ONCE, REPEAT_DAILY = "只提醒這一次", "改成每天"
+
+
+def add_choices(data: dict) -> list[tuple[str, str]]:
+    """新增藥物的確認按鈕：確認／切換每天或一次／取消。"""
+    toggle = REPEAT_ONCE if data["repeat"] == "daily" else REPEAT_DAILY
+    return [("確認", "確認"), (toggle, toggle), ("取消", "取消")]
+
+
 def advance_draft(event: MessageEvent, user_id: str, data: dict, notes: list[str] | None = None):
     """新增草稿還缺欄位就追問；齊全了就列出來請使用者確認。"""
     missing = agent.missing_fields(data)
@@ -192,7 +207,22 @@ def advance_draft(event: MessageEvent, user_id: str, data: dict, notes: list[str
         notes.append(f"⚠️ 你已經有「{same['name']}」{'、'.join(same['times'])}，確認後會再新增一筆；"
                      f"想改原本那筆請說「{same['name']}改成…」")
     set_pending(user_id, mode="add", data=data, awaiting_confirm=True)
-    reply(event, add_summary(data, notes), confirm_buttons=True)
+    reply(event, add_summary(data, notes), choices=add_choices(data))
+
+
+def remember(user_id: str, label: str, undo):
+    """記住最後一次寫入的動作和撤銷方法。"""
+    LAST_ACTIONS[user_id] = {"label": label, "undo": undo, "ts": time.time()}
+
+
+def try_undo(event: MessageEvent, user_id: str):
+    """使用者說「取消」，但沒有等待確認的動作：撤銷 5 分鐘內最後一次寫入。"""
+    last = LAST_ACTIONS.pop(user_id, None)
+    if last is None or time.time() - last["ts"] > UNDO_WINDOW:
+        reply(event, "目前沒有可以取消的動作喔。")
+        return
+    last["undo"]()
+    reply(event, f"↩️ 已撤銷：{last['label']}")
 
 
 def do_confirm(event: MessageEvent, user_id: str, pending: dict):
@@ -200,24 +230,31 @@ def do_confirm(event: MessageEvent, user_id: str, pending: dict):
     DRAFTS.pop(user_id, None)
     if pending["mode"] == "add":
         med = db.save_medication(user_id, pending["data"])
-        reply(event, f"✅ 已記下「{med.name}」，時間到我會提醒你！\n想查詢可以問我「今天要吃什麼」。")
+        remember(user_id, f"新增「{med.name}」", lambda: db.undo_add(med.id))
+        reply(event, f"✅ 已記下「{med.name}」，時間到我會提醒你！\n想查詢可以問我「今天要吃什麼」。" + UNDO_HINT)
     elif pending["mode"] == "edit":
-        db.update_medication(pending["med"]["id"], pending["data"], today())
-        reply(event, f"✅ 已更新「{pending['med']['name']}」。")
+        med_id = pending["med"]["id"]
+        snap = db.update_medication(med_id, pending["data"], today())
+        remember(user_id, f"修改「{pending['med']['name']}」", lambda: db.undo_update(med_id, snap))
+        reply(event, f"✅ 已更新「{pending['med']['name']}」。" + UNDO_HINT)
     elif pending["mode"] == "take":
         now = now_local()
-        names = []
+        names, ids = [], []
         for log_id in pending["data"]["ids"]:
             status, info = db.take_dose(log_id, user_id, now)
             if status == "ok":
+                ids.append(log_id)
                 names.append(f"{info['name']} {fmt_amount(info['dose_amount'])} {info['dose_unit']}")
         if names:
-            reply(event, f"✅ 已記錄 {now:%H:%M} 服用：\n" + "\n".join(names))
+            remember(user_id, "服藥打卡", lambda: db.undo_take(ids))
+            reply(event, f"✅ 已記錄 {now:%H:%M} 服用：\n" + "\n".join(names) + UNDO_HINT)
         else:
             reply(event, "這幾筆剛剛已經記錄過了，請不要重複服用。")
     elif pending["mode"] == "delete":
-        db.deactivate_medication(pending["med"]["id"])
-        reply(event, f"✅ 已停止「{pending['med']['name']}」的提醒，過去的服藥紀錄會保留。")
+        med_id = pending["med"]["id"]
+        schedule_ids = db.deactivate_medication(med_id)
+        remember(user_id, f"停止「{pending['med']['name']}」", lambda: db.undo_deactivate(med_id, schedule_ids))
+        reply(event, f"✅ 已停止「{pending['med']['name']}」的提醒，過去的服藥紀錄會保留。" + UNDO_HINT)
 
 
 def today_text(user_id: str) -> str:
@@ -239,7 +276,8 @@ def today_text(user_id: str) -> str:
     return "今天的服藥狀況：\n" + "\n".join(lines)
 
 
-def handle_taken(event: MessageEvent, user_id: str, name: str | None = None, confirm: bool = False):
+def handle_taken(event: MessageEvent, user_id: str, name: str | None = None, confirm: bool = False,
+                 text: str = ""):
     """使用者說「吃了」：找最近該吃的藥打卡；如果剛剛已經吃過，提醒不要重複服用。
     confirm=True（由 AI 判斷出來的打卡）時，先請使用者確認再記錄。"""
     now = now_local()
@@ -252,14 +290,16 @@ def handle_taken(event: MessageEvent, user_id: str, name: str | None = None, con
             set_pending(user_id, mode="take", data={"ids": [c["id"] for c in targets]}, awaiting_confirm=True)
             reply(event, f"要記錄 {now:%H:%M} 服用以下的藥嗎？\n" + "\n".join(lines), confirm_buttons=True)
             return
-        names = []
+        names, ids = [], []
         for c in targets:
             status, info = db.take_dose(c["id"], user_id, now)
             if status == "ok":
+                ids.append(c["id"])
                 names.append(f"{info['name']} {fmt_amount(info['dose_amount'])} {info['dose_unit']}")
         late = int((now - latest).total_seconds() // 60)
         note = f"\n（比預定的 {latest:%H:%M} 晚了 {late} 分鐘，下次要準時喔）" if late > 60 else ""
-        reply(event, f"✅ 已記錄 {now:%H:%M} 服用：\n" + "\n".join(names) + note)
+        remember(user_id, "服藥打卡", lambda: db.undo_take(ids))
+        reply(event, f"✅ 已記錄 {now:%H:%M} 服用：\n" + "\n".join(names) + note + UNDO_HINT)
         return
     recent = db.recently_taken(user_id, now, name)
     if recent:
@@ -268,6 +308,11 @@ def handle_taken(event: MessageEvent, user_id: str, name: str | None = None, con
               + "\n請不要重複服用。如果不確定有沒有吃，可以先問藥師。")
         return
     target = f"「{name}」" if name else "要吃的藥"
+    if text and not any(w in text for w in evaluator.PAST_WORDS):
+        # 「吃感冒藥」：看不出已經吃了，比較像是想吃或想設定提醒 → 主動提議
+        reply(event, f"目前沒有{target}的服藥時間。要幫你設定提醒嗎？",
+              choices=[("設定提醒", f"提醒我{text}"), ("先不用", "先不用")])
+        return
     reply(event, f"最近沒有找到{target}的服藥時間喔（前 3 小時到後 30 分鐘內）。\n"
                  "可以問我「今天要吃什麼」看看今天的安排。")
 
@@ -283,7 +328,8 @@ def handle_postback(event: PostbackEvent):
     if action == "taken":
         status, info = db.take_dose(int(log_id), user_id, now)
         if status == "ok":
-            reply(event, f"✅ 已記錄 {now:%H:%M} 服用「{info['name']}」，做得好！")
+            remember(user_id, f"「{info['name']}」服藥打卡", lambda: db.undo_take([int(log_id)]))
+            reply(event, f"✅ 已記錄 {now:%H:%M} 服用「{info['name']}」，做得好！" + UNDO_HINT)
         elif status == "already":
             reply(event, f"⚠️ 這次的「{info['name']}」你在 {info['taken_at']:%H:%M} 已經記錄過了，請不要重複服用。")
         else:
@@ -308,13 +354,24 @@ def handle_text(event: MessageEvent):
         return
 
     # 1. 正在等使用者確認：先處理「確認／取消」，不用問 Gemini
+    if text in NO or text in UNDO_WORDS or text == "先不用":
+        if pending:                 # 有還沒完成或等待確認的動作 → 取消它
+            DRAFTS.pop(user_id, None)
+            reply(event, "好的，已取消，沒有做任何變更。")
+        elif text in UNDO_WORDS:    # 只有明確說「取消／撤銷」才撤銷剛存的資料，避免「不用」誤觸
+            try_undo(event, user_id)
+        else:
+            reply(event, "好的，有需要再跟我說～")
+        return
     if pending and pending["awaiting_confirm"]:
         if text in YES:
             do_confirm(event, user_id, pending)
             return
-        if text in NO:
-            DRAFTS.pop(user_id, None)
-            reply(event, "好的，已取消，沒有做任何變更。")
+        if pending["mode"] == "add" and text in (REPEAT_ONCE, REPEAT_DAILY):  # 切換每天／一次，不用問 Gemini
+            data = dict(pending["data"])
+            data["repeat"] = "once" if text == REPEAT_ONCE else "daily"
+            set_pending(user_id, mode="add", data=data, awaiting_confirm=True)
+            reply(event, add_summary(data), choices=add_choices(data))
             return
         # 其他回覆：新增草稿視為「修改內容」交給 Gemini 合併；修改／刪除則當成新的指令
 
@@ -385,7 +442,7 @@ def handle_text(event: MessageEvent):
         reply(event, today_text(user_id))
 
     elif result.intent == "mark_taken":
-        handle_taken(event, user_id, result.name, confirm=True)  # AI 判斷的打卡，先確認
+        handle_taken(event, user_id, result.name, confirm=True, text=text)  # AI 判斷的打卡，先確認
 
     elif result.intent == "health_concern":
         reply(event, HEALTH_REPLY)

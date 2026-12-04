@@ -16,6 +16,7 @@ PERIODS = {
     "傍晚": (16, 20), "晚上": (17, 24), "晚餐": (17, 22), "睡前": (20, 26), "半夜": (0, 5),
 }
 PAST_WORDS = ("了", "過", "完")
+NOT_TAKEN_WORDS = ("沒吃", "忘記", "忘了", "還沒", "好像", "不確定", "不知道有沒有")  # 沒吃或不確定有沒有吃
 SMALL_UNITS_MAX = 10      # 顆、錠、包…一次最多幾個才算合理
 LIQUID_UNITS = {"毫升", "ml", "ML", "cc", "c.c."}
 LIQUID_MAX = 60
@@ -50,6 +51,10 @@ def check(text: str, r: ParseResult) -> Verdict:
     if r.intent == "mark_taken" and r.times and not any(w in text for w in PAST_WORDS):
         v.problems.append("句子指定了服藥時間而且不是過去式，這是要設定提醒，intent 應為 add_medication，不是 mark_taken。")
 
+    # 1b. 使用者說沒吃或不確定，絕對不能記成已吃藥
+    if r.intent == "mark_taken" and any(w in text for w in NOT_TAKEN_WORDS):
+        v.problems.append("使用者表示沒吃或不確定有沒有吃，不能當成 mark_taken；應該是 query_today 或 other。")
+
     if r.intent in ("add_medication", "edit_medication") and r.times:
         # 2. 時間格式
         bad = [t for t in r.times if not _valid_time(t)]
@@ -77,6 +82,8 @@ def check(text: str, r: ParseResult) -> Verdict:
 def auto_fix(text: str, r: ParseResult) -> list[str]:
     """Gemini 重做後還是不對時，用規則修正能確定的部分。回傳要告訴使用者的說明。"""
     notes = []
+    if r.intent == "mark_taken" and any(w in text for w in NOT_TAKEN_WORDS):
+        r.intent = "query_today"  # 改成列出今天的服藥狀況，讓使用者自己確認
     if r.intent == "mark_taken" and r.times and not any(w in text for w in PAST_WORDS):
         r.intent = "add_medication"
     if r.intent in ("add_medication", "edit_medication") and r.times and all(_valid_time(t) for t in r.times):

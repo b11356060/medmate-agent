@@ -48,7 +48,7 @@ Python · FastAPI · LINE Messaging API（line-bot-sdk v3）· Google Gemini API
 - [x] 第 1 週：LINE echo bot、Gemini 金鑰測試
 - [x] 第 2 週：Gemini 解析自然語言、確認後存入 SQLite、修改與停用藥物、查詢今日用藥
 - [x] 第 3 週：定時推播提醒、服藥打卡、重複服藥警告、未回應再提醒、漏服判定
-- [x] 第 4 週：Evaluator 檢查層、AI 打卡確認、離線測試集
+- [x] 第 4 週：Evaluator 檢查層、AI 打卡確認、離線測試集（簡單題＋困難題）、5 分鐘內撤銷
 - [ ] 第 4 週：實測準確率、錄製 demo
 - [ ] 第 5–6 週：藥袋拍照建檔、LIFF 拍照確認、家屬綁定與逐級通報、家屬網頁儀表板
 - [ ] 第 7–8 週：鏡頭動作辨識、模擬藥盒、交叉比對
@@ -76,7 +76,8 @@ Python · FastAPI · LINE Messaging API（line-bot-sdk v3）· Google Gemini API
 ## 設計重點
 
 - **Planner → Generator → Evaluator 架構**（參考 Anthropic [Harness design](https://www.anthropic.com/engineering/harness-design-long-running-apps)）：Gemini 判斷意圖並產生欄位，寫入前由獨立的 Evaluator（`evaluator.py`）用規則檢查時段、意圖、劑量是否合理；不合理就附上問題請 Gemini 重做，仍不合理則以規則修正或改問使用者，最後再由使用者確認。
-- **離線測試集**：`eval_test.py` 用 50 句測試句實測 Gemini，比較原始準確率與經過 Evaluator 後的準確率。
+- **離線測試集**：`eval_test.py` 分成簡單題 50 句、困難題 21 句（口語、錯字、模稜兩可、一句多件事），比較 Gemini 原始準確率與經過 Evaluator 後的準確率。
+- **5 分鐘內可撤銷**：新增、修改、停用、打卡之後說「取消」即可還原，避免長輩按錯。
 - **規則優先、AI 備援**：「一顆」「吃了」這類簡單回答直接用規則判斷，複雜句子才交給 Gemini，省額度也不怕 AI 塞車。
 - **模型備援**：Gemini 回 503／429 時自動重試並依序改用備用模型。
 - **寫入前一律確認**：新增、修改、停用藥物都先列出內容請使用者確認，避免 AI 解析錯誤直接寫進資料庫。

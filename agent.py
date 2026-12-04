@@ -136,6 +136,10 @@ def parse_message(text: str, draft: dict | None = None, feedback: list[str] | No
                     print(f"[Gemini] {model} 第 {attempt + 1} 次失敗（{e.code}），稍後重試…")
                     time.sleep(2 ** attempt)  # 1、2、4 秒
                     continue
+                if e.code in (403, 404):
+                    # 這個模型不存在或不開放給你的帳號 → 不用重試，直接換下一個備用模型
+                    print(f"[Gemini] {model} 無法使用（{e.code}），請從 .env 移除；改用下一個模型…")
+                    break
                 raise
     raise RuntimeError(f"Gemini 暫時無法使用：{last_error}")
 

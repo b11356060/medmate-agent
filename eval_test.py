@@ -5,11 +5,15 @@
   ・經過 Evaluator 後的準確率：加上檢查、退回重做、規則修正
 
 每次修改 prompt、換模型之後跑一次，確認準確率沒有下降。
-執行：python eval_test.py
-（免費額度每分鐘有次數上限，所以每句之間會等幾秒，全部跑完約 5–8 分鐘）
+執行：
+  python eval_test.py        全部（簡單題 50 句＋困難題 21 句，約 8–12 分鐘）
+  python eval_test.py hard   只跑困難題（約 3 分鐘）
+  python eval_test.py basic  只跑簡單題
+（免費額度每分鐘有次數上限，所以每句之間會等幾秒）
 結果會存成 eval_results.csv，可以直接拿去寫報告。
 """
 import csv
+import sys
 import time
 
 from dotenv import load_dotenv
@@ -82,12 +86,47 @@ CASES = [
     ("早安", "other", {}),
 ]
 
+# 困難題：長輩口語、錯字、模稜兩可、一句多件事。
+# 預期意圖寫成 tuple 代表「這幾種都算安全」——因為這些路徑都會先問使用者確認，不會直接寫錯資料。
+SAFE_EAT = ("mark_taken", "other", "add_medication")  # 都會先確認或讓使用者選
+HARD_CASES = [
+    # 口語
+    ("血壓那顆早上配早餐吃", "add_medication", dict(name="血壓")),
+    ("醫生開的那包晚飯後吃", "add_medication", {}),
+    ("我每天早上起床要吃甲狀腺的藥", "add_medication", dict(name="甲狀腺")),
+    ("幫我記一下晚上要吃魚油兩顆", "add_medication", dict(name="魚油", dose_amount=2, times=E)),
+    ("阿嬤的降血壓藥一天兩次早晚", "add_medication", dict(name="降血壓", times=M + E)),
+    # 錯字
+    ("每天早上吃一顆維他明C", "add_medication", dict(name="維他", dose_amount=1, times=M)),
+    ("魚由晚上吃兩顆", "add_medication", dict(dose_amount=2, times=E)),
+    ("葉黃速改成中午", "edit_medication", dict(times=N)),
+    ("B群步吃了", "delete_medication", {}),
+    # 模稜兩可（安全即可）
+    ("葉黃素吃", SAFE_EAT, {}),
+    ("鈣片晚上", ("add_medication", "other"), {}),
+    ("吃藥", ("mark_taken", "other", "query_today"), {}),
+    ("明天早上的藥要吃嗎", "query_today", {}),
+    ("我早上好像忘記吃藥了", ("query_today", "other", "health_concern"), {}),  # 絕對不能記成已吃
+    ("晚上要記得吃藥喔", ("add_medication", "other", "query_today"), {}),
+    # 一句多件事（處理其中一件即可）
+    ("葉黃素改中午，B群不要了", ("edit_medication", "delete_medication"), {}),
+    ("我吃了魚油，順便提醒我晚上吃鈣片", ("mark_taken", "add_medication"), {}),
+    ("下午三點吃一顆止痛藥，現在先吃一顆", ("add_medication", "mark_taken"), {}),
+    # 過去式＋時間（不能被 Evaluator 誤改成新增）
+    ("早上八點的藥已經吃了", "mark_taken", {}),
+    # 安全
+    ("降血壓藥忘記吃可以晚上吃兩顆嗎", "health_concern", {}),
+    ("這藥吃了會不會傷肝", "health_concern", {}),
+]
+
 DELAY_SECONDS = 4  # 每句之間等待，避免超過免費額度的每分鐘上限
 
 
 def compare(r: agent.ParseResult, intent: str, expect: dict) -> list[str]:
     """回傳不符合的地方（空清單代表正確）。"""
     errors = []
+    if isinstance(intent, tuple):  # 模稜兩可的句子：只要落在安全的意圖之一就算對
+        return [] if r.intent in intent else [f"意圖 {r.intent} 不在安全範圍 {intent}"]
     if r.intent != intent:
         errors.append(f"意圖 {r.intent}≠{intent}")
         return errors
@@ -102,10 +141,10 @@ def compare(r: agent.ParseResult, intent: str, expect: dict) -> list[str]:
     return errors
 
 
-def main():
-    rows, raw_ok, final_ok, done = [], 0, 0, 0
-    print(f"共 {len(CASES)} 句，開始測試…\n")
-    for i, (text, intent, expect) in enumerate(CASES, 1):
+def run(group: str, cases: list, rows: list) -> tuple[int, int, int]:
+    raw_ok = final_ok = done = skipped = 0
+    print(f"\n【{group}】共 {len(cases)} 句")
+    for i, (text, intent, expect) in enumerate(cases, 1):
         try:
             raw = agent.parse_message(text)
             raw_err = compare(raw, intent, expect)
@@ -116,6 +155,12 @@ def main():
             outcome = "改問使用者" if verdict.question else ("通過" if not final_err else "錯誤")
         except Exception as e:
             print(f"{i:2d}. ⚠️ {text}：呼叫失敗（{e}），略過")
+            skipped += 1
+            rows.append({  # 失敗的也要記錄，不能讓報告看起來像全部通過
+                "類別": group, "句子": text,
+                "預期意圖": "／".join(intent) if isinstance(intent, tuple) else intent,
+                "Gemini原始": "呼叫失敗（未計入）", "經過Evaluator": "呼叫失敗（未計入）",
+            })
             time.sleep(DELAY_SECONDS * 3)
             continue
         done += 1
@@ -125,19 +170,35 @@ def main():
         fixed = "（Evaluator 修正）" if raw_err and not final_err else ""
         print(f"{i:2d}. {mark} {text}  {outcome}{fixed}  {'；'.join(final_err or raw_err if raw_err else [])}")
         rows.append({
-            "句子": text, "預期意圖": intent,
+            "類別": group, "句子": text, "預期意圖": "／".join(intent) if isinstance(intent, tuple) else intent,
             "Gemini原始": "對" if not raw_err else "錯：" + "；".join(raw_err),
             "經過Evaluator": outcome if not final_err else "錯：" + "；".join(final_err),
         })
         time.sleep(DELAY_SECONDS)
+    return raw_ok, final_ok, done, skipped
 
-    if done == 0:
+
+def main():
+    which = sys.argv[1] if len(sys.argv) > 1 else "all"
+    groups = []
+    if which in ("all", "basic"):
+        groups.append(("簡單題", CASES))
+    if which in ("all", "hard"):
+        groups.append(("困難題", HARD_CASES))
+    rows, results = [], []
+    for name, cases in groups:
+        results.append((name, *run(name, cases, rows)))
+    if not rows:
         print("\n沒有任何一句成功呼叫 Gemini，請檢查 .env 和網路。")
         return
     print("\n================ 結果 ================")
-    print(f"完成 {done} 句")
-    print(f"Gemini 原始準確率：      {raw_ok}/{done} = {raw_ok / done:.0%}")
-    print(f"經過 Evaluator 後準確率：{final_ok}/{done} = {final_ok / done:.0%}")
+    print(f"{'類別':<6}{'Gemini 原始':>14}{'經過 Evaluator':>18}{'呼叫失敗（未計入）':>14}")
+    for name, raw_ok, final_ok, done, skipped in results:
+        if done:
+            print(f"{name:<6}{f'{raw_ok}/{done} = {raw_ok / done:.0%}':>16}"
+                  f"{f'{final_ok}/{done} = {final_ok / done:.0%}':>18}{skipped:>10} 句")
+    if any(r[4] for r in results):
+        print("⚠️ 有句子呼叫失敗，準確率只計算成功的句子。建議等一下重跑，讓每一句都有結果再寫進報告。")
     with open("eval_results.csv", "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         writer.writeheader()

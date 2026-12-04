@@ -285,10 +285,13 @@ def find_medication(line_user_id: str, name: str | None = None) -> dict | None:
         }
 
 
-def update_medication(med_id: int, changes: dict, today: date):
-    """修改劑量或時間。改時間時，舊的時間停用、從今天起改用新的時間（保留歷史紀錄）。"""
+def update_medication(med_id: int, changes: dict, today: date) -> dict:
+    """修改劑量或時間。改時間時，舊的時間停用、從今天起改用新的時間（保留歷史紀錄）。
+    回傳修改前的快照，給「撤銷」使用。"""
     with Session(engine) as session:
         med = session.get(Medication, med_id)
+        snap = {"dose_amount": med.dose_amount, "dose_unit": med.dose_unit,
+                "old_active": [s.id for s in med.schedules if s.active], "new_ids": []}
         if changes.get("dose_amount"):
             med.dose_amount = changes["dose_amount"]
         if changes.get("dose_unit"):
@@ -296,18 +299,75 @@ def update_medication(med_id: int, changes: dict, today: date):
         if changes.get("times"):
             for s in med.schedules:
                 s.active = False
-            for t in changes["times"]:
-                session.add(Schedule(medication_id=med.id, time_of_day=t, repeat="daily", start_date=today))
+            new = [Schedule(medication_id=med.id, time_of_day=t, repeat="daily", start_date=today)
+                   for t in changes["times"]]
+            session.add_all(new)
+            session.flush()
+            snap["new_ids"] = [s.id for s in new]
         session.commit()
+        return snap
 
 
-def deactivate_medication(med_id: int):
-    """停止提醒某個藥（不直接刪除，保留過去的服藥紀錄）。"""
+def deactivate_medication(med_id: int) -> list[int]:
+    """停止提醒某個藥（不直接刪除，保留過去的服藥紀錄）。回傳原本啟用的時間，給「撤銷」使用。"""
     with Session(engine) as session:
         med = session.get(Medication, med_id)
+        active = [s.id for s in med.schedules if s.active]
         med.active = False
         for s in med.schedules:
             s.active = False
+        session.commit()
+        return active
+
+
+# ---------- 撤銷（存檔後 5 分鐘內說「取消」）----------
+
+def _delete_schedules(session: Session, schedule_ids: list[int]):
+    for sid in schedule_ids:
+        for log in session.scalars(select(DoseLog).where(DoseLog.schedule_id == sid)).all():
+            session.delete(log)
+        s = session.get(Schedule, sid)
+        if s is not None:
+            session.delete(s)
+
+
+def undo_add(med_id: int):
+    """撤銷剛新增的藥：整筆刪除（剛建立，沒有需要保留的紀錄）。"""
+    with Session(engine) as session:
+        med = session.get(Medication, med_id)
+        if med is None:
+            return
+        _delete_schedules(session, [s.id for s in med.schedules])
+        session.delete(med)
+        session.commit()
+
+
+def undo_update(med_id: int, snap: dict):
+    with Session(engine) as session:
+        med = session.get(Medication, med_id)
+        med.dose_amount, med.dose_unit = snap["dose_amount"], snap["dose_unit"]
+        _delete_schedules(session, snap["new_ids"])
+        for sid in snap["old_active"]:
+            session.get(Schedule, sid).active = True
+        session.commit()
+
+
+def undo_deactivate(med_id: int, schedule_ids: list[int]):
+    with Session(engine) as session:
+        med = session.get(Medication, med_id)
+        med.active = True
+        for sid in schedule_ids:
+            session.get(Schedule, sid).active = True
+        session.commit()
+
+
+def undo_take(log_ids: list[int]):
+    """撤銷打卡：改回待服（不再重新推播，超過時間會自動變成漏服）。"""
+    with Session(engine) as session:
+        for lid in log_ids:
+            log = session.get(DoseLog, lid)
+            if log is not None and log.status == "taken":
+                log.status, log.taken_at, log.method = "pending", None, None
         session.commit()
 
 
