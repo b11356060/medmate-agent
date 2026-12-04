@@ -39,7 +39,8 @@ SYSTEM_PROMPT = """你是「用藥小管家」，幫使用者在 LINE 上管理�
   name 填要修改的藥名（沒說就留空），其他欄位只填要改的部分，沒提到的留空。
 - delete_medication：不再吃某個藥、要刪除或停止提醒（例如「不吃B群了」「刪掉魚油」）。name 填藥名。
 - query_today：問今天（或接下來）要吃什麼藥
-- mark_taken：表示已經吃了藥
+- mark_taken：表示「已經」吃了藥（例如「吃了」「我剛吃過葉黃素」「早上的藥吃完了」）。
+  句子裡有指定之後的時間（例如「今天 23:38 吃一顆維他命C」「晚上八點吃魚油」）是要設定提醒，屬於 add_medication，不是 mark_taken。
 - health_concern：描述身體不適、副作用、過敏，或問劑量能不能調整
 - other：其他閒聊或無法判斷
 
@@ -100,8 +101,9 @@ def quick_dose(text: str) -> tuple[float, str] | None:
     return amount, unit
 
 
-def parse_message(text: str, draft: dict | None = None) -> ParseResult:
-    """呼叫 Gemini 解析訊息。模型忙碌（429/5xx）時自動重試，並改用備用模型。"""
+def parse_message(text: str, draft: dict | None = None, feedback: list[str] | None = None) -> ParseResult:
+    """Generator：呼叫 Gemini 解析訊息。模型忙碌（429/5xx）時自動重試，並改用備用模型。
+    feedback 是 Evaluator 退回時附上的問題，請 Gemini 依此修正後重新產生。"""
     now = datetime.now(TZ).strftime("%Y-%m-%d %A %H:%M")
     draft_note = ""
     if draft:
@@ -109,6 +111,9 @@ def parse_message(text: str, draft: dict | None = None) -> ParseResult:
             "\n使用者目前有一筆尚未完成的藥物資料：" + json.dumps(draft, ensure_ascii=False)
             + "\n如果這句話是在補充或修改它，intent 用 add_medication，並輸出合併後的完整欄位。"
         )
+    if feedback:
+        draft_note += "\n\n你上一次的解析沒有通過檢查，問題如下，請修正後重新輸出：\n" + "\n".join(
+            f"- {p}" for p in feedback)
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_PROMPT.format(now=now, draft_note=draft_note),
         response_mime_type="application/json",

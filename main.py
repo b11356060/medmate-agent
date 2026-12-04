@@ -25,6 +25,7 @@ load_dotenv()  # 讀取 .env 裡的金鑰
 
 import agent  # noqa: E402  (要在 load_dotenv 之後載入)
 import db  # noqa: E402
+import evaluator  # noqa: E402
 import reminders  # noqa: E402
 
 CHANNEL_SECRET = os.getenv("LINE_CHANNEL_SECRET")
@@ -94,12 +95,15 @@ async def callback(request: Request, background_tasks: BackgroundTasks):
 
 # ---------- 回覆小工具 ----------
 
-def reply(event: MessageEvent, text: str, confirm_buttons: bool = False):
-    quick = None
+def reply(event: MessageEvent, text: str, confirm_buttons: bool = False,
+          choices: list[tuple[str, str]] | None = None):
+    """回覆訊息。confirm_buttons 附上「確認／取消」；choices 附上自訂選項 [(按鈕文字, 送出的文字)]。"""
     if confirm_buttons:
+        choices = [("確認", "確認"), ("取消", "取消")]
+    quick = None
+    if choices:
         quick = QuickReply(items=[
-            QuickReplyItem(action=MessageAction(label="確認", text="確認")),
-            QuickReplyItem(action=MessageAction(label="取消", text="取消")),
+            QuickReplyItem(action=MessageAction(label=label, text=sent)) for label, sent in choices
         ])
     with ApiClient(configuration) as api_client:
         MessagingApi(api_client).reply_message(ReplyMessageRequest(
@@ -130,7 +134,7 @@ def fmt_amount(x: float) -> str:
     return str(int(x)) if float(x).is_integer() else str(x)
 
 
-def add_summary(d: dict) -> str:
+def add_summary(d: dict, notes: list[str] | None = None) -> str:
     when = "每天" if d["repeat"] == "daily" else d["start_date"]
     lines = [
         "請確認以下內容：",
@@ -140,11 +144,13 @@ def add_summary(d: dict) -> str:
     ]
     if d["repeat"] == "daily":
         lines.append(f"從 {d['start_date']} 開始")
+    for n in notes or []:
+        lines.append(f"（{n}）")
     lines.append("\n正確請按「確認」，要修改可以直接告訴我（例如：改成九點）。")
     return "\n".join(lines)
 
 
-def edit_summary(med: dict, changes: dict) -> str:
+def edit_summary(med: dict, changes: dict, notes: list[str] | None = None) -> str:
     lines = [f"要修改「{med['name']}」："]
     if changes.get("dose_amount") or changes.get("dose_unit"):
         new_amount = changes.get("dose_amount") or med["dose_amount"]
@@ -152,6 +158,8 @@ def edit_summary(med: dict, changes: dict) -> str:
         lines.append(f"劑量：{fmt_amount(med['dose_amount'])} {med['dose_unit']} → {fmt_amount(new_amount)} {new_unit}")
     if changes.get("times"):
         lines.append(f"時間：{'、'.join(med['times'])} → 每天 {'、'.join(sorted(changes['times']))}")
+    for n in notes or []:
+        lines.append(f"（{n}）")
     lines.append("\n正確請按「確認」。")
     return "\n".join(lines)
 
@@ -170,7 +178,7 @@ def set_pending(user_id: str, **fields):
     DRAFTS[user_id] = {"ts": time.time(), **fields}
 
 
-def advance_draft(event: MessageEvent, user_id: str, data: dict):
+def advance_draft(event: MessageEvent, user_id: str, data: dict, notes: list[str] | None = None):
     """新增草稿還缺欄位就追問；齊全了就列出來請使用者確認。"""
     missing = agent.missing_fields(data)
     if missing:
@@ -178,8 +186,13 @@ def advance_draft(event: MessageEvent, user_id: str, data: dict):
         reply(event, FIELD_QUESTIONS[missing[0]])
         return
     data = agent.fill_defaults(data)
+    notes = list(notes or [])
+    same = db.find_medication(user_id, data["name"])
+    if same and same["name"] == data["name"]:  # Evaluator：已經有同名的藥
+        notes.append(f"⚠️ 你已經有「{same['name']}」{'、'.join(same['times'])}，確認後會再新增一筆；"
+                     f"想改原本那筆請說「{same['name']}改成…」")
     set_pending(user_id, mode="add", data=data, awaiting_confirm=True)
-    reply(event, add_summary(data), confirm_buttons=True)
+    reply(event, add_summary(data, notes), confirm_buttons=True)
 
 
 def do_confirm(event: MessageEvent, user_id: str, pending: dict):
@@ -191,6 +204,17 @@ def do_confirm(event: MessageEvent, user_id: str, pending: dict):
     elif pending["mode"] == "edit":
         db.update_medication(pending["med"]["id"], pending["data"], today())
         reply(event, f"✅ 已更新「{pending['med']['name']}」。")
+    elif pending["mode"] == "take":
+        now = now_local()
+        names = []
+        for log_id in pending["data"]["ids"]:
+            status, info = db.take_dose(log_id, user_id, now)
+            if status == "ok":
+                names.append(f"{info['name']} {fmt_amount(info['dose_amount'])} {info['dose_unit']}")
+        if names:
+            reply(event, f"✅ 已記錄 {now:%H:%M} 服用：\n" + "\n".join(names))
+        else:
+            reply(event, "這幾筆剛剛已經記錄過了，請不要重複服用。")
     elif pending["mode"] == "delete":
         db.deactivate_medication(pending["med"]["id"])
         reply(event, f"✅ 已停止「{pending['med']['name']}」的提醒，過去的服藥紀錄會保留。")
@@ -215,13 +239,19 @@ def today_text(user_id: str) -> str:
     return "今天的服藥狀況：\n" + "\n".join(lines)
 
 
-def handle_taken(event: MessageEvent, user_id: str, name: str | None = None):
-    """使用者說「吃了」：找最近該吃的藥打卡；如果剛剛已經吃過，提醒不要重複服用。"""
+def handle_taken(event: MessageEvent, user_id: str, name: str | None = None, confirm: bool = False):
+    """使用者說「吃了」：找最近該吃的藥打卡；如果剛剛已經吃過，提醒不要重複服用。
+    confirm=True（由 AI 判斷出來的打卡）時，先請使用者確認再記錄。"""
     now = now_local()
     candidates = db.takeable_doses(user_id, now, name)
     if candidates:
         latest = max(c["due_at"] for c in candidates)  # 只打卡最近的那一個時段
         targets = [c for c in candidates if c["due_at"] == latest]
+        if confirm:
+            lines = [f"{c['name']} {fmt_amount(c['dose_amount'])} {c['dose_unit']}" for c in targets]
+            set_pending(user_id, mode="take", data={"ids": [c["id"] for c in targets]}, awaiting_confirm=True)
+            reply(event, f"要記錄 {now:%H:%M} 服用以下的藥嗎？\n" + "\n".join(lines), confirm_buttons=True)
+            return
         names = []
         for c in targets:
             status, info = db.take_dose(c["id"], user_id, now)
@@ -302,18 +332,37 @@ def handle_text(event: MessageEvent):
     add_draft = pending["data"] if pending and pending["mode"] == "add" else None
     show_loading(user_id)
     try:
+        # Planner + Generator：Gemini 判斷意圖並產生欄位
         result = agent.parse_message(text, add_draft)
+        # Evaluator：檢查結果，不合理就請 Gemini 依回饋重做，再不行用規則修正或改問使用者
+        result, verdict = evaluator.evaluate(
+            text, result, lambda feedback: agent.parse_message(text, add_draft, feedback))
     except Exception as e:
         print("Gemini 錯誤：", e)
         note = "你剛剛的資料我還記著，" if add_draft else ""
         reply(event, f"AI 暫時有點忙，{note}請過一分鐘再傳一次 🙏")
         return
+    notes = verdict.notes
     fields = {k: v for k, v in result.model_dump().items() if k != "intent" and v not in (None, [], "")}
+    if verdict.question:
+        if result.intent == "add_medication":  # 劑量有疑慮：先保留其他欄位，等使用者重新回答劑量
+            data = dict(add_draft) if add_draft else {}
+            data.update({k: v for k, v in fields.items() if k not in ("dose_amount", "dose_unit")})
+            data.pop("dose_amount", None)
+            data.pop("dose_unit", None)
+            set_pending(user_id, mode="add", data=data, awaiting_confirm=False)
+        reply(event, verdict.question)
+        return
+
+    # 看不出是要設定提醒還是已經吃了 → 讓使用者選
+    if evaluator.is_ambiguous_eat(text, result):
+        reply(event, "你是要：", choices=[("設定提醒", f"提醒我{text}"), ("我已經吃了", "吃了")])
+        return
 
     if result.intent == "add_medication":
         data = dict(add_draft) if add_draft else {}
         data.update(fields)
-        advance_draft(event, user_id, data)
+        advance_draft(event, user_id, data, notes)
 
     elif result.intent in ("edit_medication", "delete_medication"):
         med = db.find_medication(user_id, result.name)
@@ -330,13 +379,13 @@ def handle_text(event: MessageEvent):
             reply(event, f"「{med['name']}」要改成什麼呢？例如：改成晚上九點、改成兩顆")
             return
         set_pending(user_id, mode="edit", med=med, data=changes, awaiting_confirm=True)
-        reply(event, edit_summary(med, changes), confirm_buttons=True)
+        reply(event, edit_summary(med, changes, notes), confirm_buttons=True)
 
     elif result.intent == "query_today":
         reply(event, today_text(user_id))
 
     elif result.intent == "mark_taken":
-        handle_taken(event, user_id, result.name)
+        handle_taken(event, user_id, result.name, confirm=True)  # AI 判斷的打卡，先確認
 
     elif result.intent == "health_concern":
         reply(event, HEALTH_REPLY)
