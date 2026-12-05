@@ -105,6 +105,7 @@ def _log_info(log: DoseLog) -> dict:
     med = log.schedule.medication
     return {
         "id": log.id, "line_user_id": med.user.line_user_id, "medication_id": med.id,
+        "permission_level": med.user.permission_level,
         "name": med.name, "dose_amount": med.dose_amount, "dose_unit": med.dose_unit,
         "due_at": log.due_at, "taken_at": log.taken_at, "status": log.status,
     }
@@ -158,7 +159,7 @@ def mark_missed(now: datetime) -> list[dict]:
     """超過時間還沒打卡的改成漏服，回傳這些紀錄（第二階段會拿來通知家屬）。"""
     with Session(engine) as session:
         logs = session.scalars(select(DoseLog).where(
-            DoseLog.status == "pending", DoseLog.due_at < now - LATE_LIMIT,
+            DoseLog.status.in_(("pending", "unconfirmed")), DoseLog.due_at < now - LATE_LIMIT,
         )).all()
         for log in logs:
             log.status = "missed"
@@ -203,7 +204,7 @@ def takeable_doses(line_user_id: str, now: datetime, name: str | None = None) ->
     """使用者說「吃了」時，可以打卡的紀錄：前 3 小時到後 30 分鐘內、還沒打卡的。"""
     with Session(engine) as session:
         logs = _user_logs(session, line_user_id, now - timedelta(hours=3), now + timedelta(minutes=30))
-        result = [_log_info(log) for log in logs if log.status in ("pending", "missed")]
+        result = [_log_info(log) for log in logs if log.status in ("pending", "missed", "unconfirmed")]
     if name:
         key = name.strip().lower()
         result = [r for r in result if key in r["name"].lower() or r["name"].lower() in key]
@@ -506,3 +507,44 @@ def leave_as_caregiver(caregiver_line_id: str) -> list[str]:
             c.status = "removed"
         session.commit()
         return patients
+
+
+# ---------- 權限等級（L0 文字、L1 拍照確認、L2 鏡頭、L3 感測） ----------
+
+def get_permission(line_user_id: str) -> int:
+    with Session(engine) as session:
+        user = session.scalar(select(User).where(User.line_user_id == line_user_id))
+        return user.permission_level if user else 0
+
+
+def set_permission(line_user_id: str, level: int, now: datetime):
+    """設定權限等級；開啟時記錄同意的時間（計劃書：開啟 L1 以上須取得本人同意）。"""
+    with Session(engine) as session:
+        user = get_or_create_user(session, line_user_id)
+        user.permission_level = level
+        if level > 0:
+            user.consent_at = now
+        session.commit()
+
+
+def dose_for_photo(log_id: int, line_user_id: str) -> dict | None:
+    with Session(engine) as session:
+        log = session.get(DoseLog, log_id)
+        if log is None or log.schedule.medication.user.line_user_id != line_user_id:
+            return None
+        return _log_info(log)
+
+
+def record_photo_check(log_id: int, line_user_id: str, now: datetime, taken: bool, confidence: float):
+    """拍照確認的結果：通過 → taken（方式 photo）；不確定 → unconfirmed，等使用者手動確認。"""
+    with Session(engine) as session:
+        log = session.get(DoseLog, log_id)
+        if log is None or log.schedule.medication.user.line_user_id != line_user_id or log.status == "taken":
+            return
+        log.confidence = confidence
+        log.method = "photo"
+        if taken:
+            log.status, log.taken_at, log.next_remind_at = "taken", now, None
+        else:
+            log.status = "unconfirmed"
+        session.commit()

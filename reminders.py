@@ -10,7 +10,7 @@ from datetime import datetime
 from apscheduler.schedulers.background import BackgroundScheduler
 from linebot.v3.messaging import (
     ApiClient, ButtonsTemplate, Configuration, MessagingApi, PostbackAction, PushMessageRequest,
-    TemplateMessage, TextMessage,
+    TemplateMessage, TextMessage, URIAction,
 )
 
 import db
@@ -64,17 +64,25 @@ def fmt_amount(x: float) -> str:
     return str(int(x)) if float(x).is_integer() else str(x)
 
 
+def reminder_actions(info: dict) -> list:
+    actions = [
+        PostbackAction(label="✅ 已服用", data=f"taken:{info['id']}", display_text=f"已服用{info['name']}"),
+        PostbackAction(label=f"⏰ {SNOOZE_MINUTES} 分鐘後提醒", data=f"snooze:{info['id']}",
+                       display_text="晚點提醒我"),
+    ]
+    liff_id = os.getenv("LIFF_ID", "")
+    if liff_id and info.get("permission_level", 0) >= 1:  # 開啟 L1 才顯示拍照按鈕
+        actions.insert(1, URIAction(label="📷 拍照確認", uri=f"https://liff.line.me/{liff_id}?log={info['id']}"))
+    return actions
+
+
 def reminder_message(info: dict) -> TemplateMessage:
     again = "（再提醒一次）" if info["remind_count"] > 1 else ""
     text = (f"⏰ {info['due_at'].strftime('%H:%M')} 該吃藥了{again}\n"
             f"{info['name']} {fmt_amount(info['dose_amount'])} {info['dose_unit']}")
     return TemplateMessage(
         alt_text=f"該吃{info['name']}了",
-        template=ButtonsTemplate(text=text[:160], actions=[
-            PostbackAction(label="✅ 已服用", data=f"taken:{info['id']}", display_text=f"已服用{info['name']}"),
-            PostbackAction(label=f"⏰ {SNOOZE_MINUTES} 分鐘後提醒", data=f"snooze:{info['id']}",
-                           display_text="晚點提醒我"),
-        ]),
+        template=ButtonsTemplate(text=text[:160], actions=reminder_actions(info)),
     )
 
 

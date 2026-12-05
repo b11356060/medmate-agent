@@ -231,3 +231,34 @@ def fill_defaults(draft: dict) -> dict:
     elif draft["repeat"] == "once":
         draft.pop("end_date", None)
     return draft
+
+
+# ---------- 服藥照片確認（L1） ----------
+
+class PillPhoto(BaseModel):
+    has_medicine: bool = Field(description="照片中是否清楚看得到藥物（藥丸、膠囊、藥錠、藥包、藥水）")
+    count: int | None = Field(default=None, description="看得到幾顆／錠／包，數不清楚就留空")
+    description: str | None = Field(default=None, description="藥物外觀，例如「白色圓形藥錠一顆」")
+    in_hand_or_ready: bool = Field(default=False, description="藥物是否在手上、藥盒格子或杯子旁，看起來準備要吃")
+    confidence: float = Field(description="0 到 1，對以上判斷有多確定")
+    issue: str | None = Field(default=None, description="照片太暗、模糊、看不到藥等問題，沒有就留空")
+
+
+PILL_PROMPT = """你是「用藥小管家」的服藥確認助手。使用者在服藥前拍了一張照片，請判斷：
+1. 照片中是否清楚看得到藥物，以及數量和外觀。
+2. 藥物是否在手上、藥盒格子或水杯旁，看起來準備要吃。
+只根據照片上看得到的內容判斷，不確定就降低 confidence，不要猜。
+不要描述照片中的人臉或其他個人資訊。"""
+
+
+def check_pill_photo(image: bytes, expected: str, mime_type: str = "image/jpeg") -> PillPhoto:
+    """Generator：請 Gemini 看服藥照片。照片只在這次呼叫中使用，不存檔。"""
+    config = types.GenerateContentConfig(
+        system_instruction=PILL_PROMPT,
+        response_mime_type="application/json",
+        response_schema=PillPhoto,
+        temperature=0,
+    )
+    contents = [types.Part.from_bytes(data=image, mime_type=mime_type),
+                f"這次應該吃的是：{expected}。請判斷照片。"]
+    return _generate(contents, config, PillPhoto)

@@ -27,6 +27,7 @@ load_dotenv()  # 讀取 .env 裡的金鑰
 import agent  # noqa: E402  (要在 load_dotenv 之後載入)
 import db  # noqa: E402
 import evaluator  # noqa: E402
+import liff  # noqa: E402
 import reminders  # noqa: E402
 
 CHANNEL_SECRET = os.getenv("LINE_CHANNEL_SECRET")
@@ -47,6 +48,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+app.include_router(liff.router)  # LIFF 網頁：拍照確認服藥
 
 # 等待使用者確認的動作（放在記憶體，伺服器重開就清空）：
 # {line_user_id: {"mode": "add"/"edit"/"delete", "data": {...}, "med": {...},
@@ -88,6 +90,7 @@ HELP_REPLY = (
     "・吃了（服藥打卡）\n"
     "・📷 直接傳藥袋照片，自動建檔\n"
     "・邀請家屬（漏吃藥時通知家人）\n"
+    "・開啟拍照確認（吃藥前拍照，AI 幫你確認）\n"
     "・今天要吃什麼？"
 )
 
@@ -295,6 +298,10 @@ def do_confirm(event: MessageEvent, user_id: str, pending: dict):
             reply(event, f"✅ 已記錄 {now:%H:%M} 服用：\n" + "\n".join(names) + UNDO_HINT)
         else:
             reply(event, "這幾筆剛剛已經記錄過了，請不要重複服用。")
+    elif pending["mode"] == "photo_on":
+        db.set_permission(user_id, max(1, db.get_permission(user_id)), now_local())
+        reply(event, "✅ 已開啟拍照確認！下次提醒時，按「📷 拍照確認」就可以拍照。\n"
+                     "也可以隨時用這個連結：\n" + liff.liff_url(""))
     elif pending["mode"] == "unbind":
         removed = db.remove_caregivers(user_id)
         me = reminders.display_name(configuration, user_id)
@@ -325,6 +332,8 @@ def today_text(user_id: str) -> str:
             mark = f"✅ {r['taken_at']:%H:%M} 已吃"
         elif r["status"] == "missed":
             mark = "❌ 漏服"
+        elif r["status"] == "unconfirmed":
+            mark = "❓ 照片待確認"
         elif r["status"] == "pending" or r["time"] >= now_hm:
             mark = "⏳ 待服"
         else:
@@ -376,6 +385,16 @@ def handle_taken(event: MessageEvent, user_id: str, name: str | None = None, con
 
 # ---------- 家屬綁定 ----------
 
+PHOTO_ON_WORDS = {"開啟拍照確認", "開拍照確認", "啟用拍照確認"}
+PHOTO_OFF_WORDS = {"關閉拍照確認", "關拍照確認", "停用拍照確認"}
+PHOTO_CONSENT = (
+    "📷 拍照確認服藥（權限 L1）\n"
+    "開啟後，提醒訊息會多一個「拍照確認」按鈕。吃藥前把藥放在手心拍一張照片，AI 會確認照片裡有沒有藥、數量對不對。\n\n"
+    "・照片只用來判斷，判斷完立刻刪除，不會存檔\n"
+    "・照片會交給 Google Gemini 判斷，請不要拍到臉或證件\n"
+    "・隨時說「關閉拍照確認」就能關掉\n\n"
+    "同意的話請按「同意開啟」。"
+)
 INVITE_WORDS = {"邀請家屬", "綁定家屬", "新增家屬", "加家屬", "家屬綁定"}
 LIST_WORDS = {"我的家屬", "家屬", "家屬名單"}
 UNBIND_WORDS = {"解除家屬", "移除家屬", "刪除家屬"}
@@ -386,6 +405,18 @@ LATE_MIN = int(db.LATE_LIMIT.total_seconds() // 60)
 
 def handle_family(event: MessageEvent, user_id: str, text: str) -> bool:
     """家屬相關的指令，全部用規則處理（不問 Gemini）。有處理回傳 True。"""
+    if text in PHOTO_ON_WORDS:
+        if not liff.LIFF_ID:
+            reply(event, "拍照確認還沒有設定好（缺少 LIFF_ID），請先完成 LINE 後台的 LIFF 設定。")
+            return True
+        set_pending(user_id, mode="photo_on", data={}, awaiting_confirm=True)
+        reply(event, PHOTO_CONSENT, choices=[("同意開啟", "確認"), ("先不要", "取消")])
+        return True
+    if text in PHOTO_OFF_WORDS:
+        db.set_permission(user_id, 0, now_local())
+        reply(event, "已關閉拍照確認，提醒訊息不會再出現拍照按鈕。")
+        return True
+
     if text in INVITE_WORDS:
         code = db.create_invite(user_id, now_local())
         reply_texts(event, [

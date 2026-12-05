@@ -41,7 +41,7 @@ LIFF 拍照頁 ┼─► FastAPI 後端 ─────────┤
 
 ## 技術
 
-Python · FastAPI · LINE Messaging API（line-bot-sdk v3）· Google Gemini API · SQLite / SQLAlchemy · APScheduler · LINE LIFF · Chart.js · MediaPipe · ngrok
+Python · FastAPI · LINE Messaging API（line-bot-sdk v3）· LINE LIFF· Google Gemini API · SQLite / SQLAlchemy · APScheduler · LINE LIFF · Chart.js · MediaPipe · ngrok
 
 ## 開發進度
 
@@ -52,7 +52,8 @@ Python · FastAPI · LINE Messaging API（line-bot-sdk v3）· Google Gemini API
 - [ ] 第 4 週：實測準確率、錄製 demo
 - [x] 第 5 週：藥袋拍照建檔（多種藥逐一確認、療程天數自動結束、舊藥袋警告、照片不留存）
 - [x] 第 5 週：家屬綁定（邀請碼＋長輩本人同意）與漏服通知、雙方都能隨時解除
-- [ ] 第 6 週：LIFF 拍照確認、家屬網頁儀表板
+- [x] 第 6 週：LIFF 拍照確認服藥（本人同意開啟、Evaluator 判斷數量與信心、照片不留存）
+- [ ] 第 6 週：家屬網頁儀表板（含三級家屬權限：只收通知／提議修改／授權代管）
 - [ ] 第 7–8 週：鏡頭動作辨識、模擬藥盒、交叉比對
 - [ ] 第 9–10 週：指標實測與報告
 

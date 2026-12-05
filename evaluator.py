@@ -230,3 +230,25 @@ def check_course(data: dict, dispense_date: str | None, today) -> list[str]:
     remaining = (end - today).days + 1
     data["days"] = remaining
     return [f"這包藥 {start} 領的，共 {days} 天，還剩 {remaining} 天"]
+
+
+PHOTO_MIN_CONFIDENCE = 0.7
+COUNTABLE_UNITS = {"顆", "錠", "粒", "膠囊", "包"}
+
+
+def judge_pill_photo(photo, dose_amount: float, dose_unit: str) -> tuple[bool, str]:
+    """Evaluator（拍照確認）：決定照片能不能算「已服藥」。回傳 (通過?, 給使用者看的說明)。
+    規則：看得到藥、信心夠高、數量對得上（可數的單位才比對），三個都成立才通過；
+    其他情況一律不自動記錄，請使用者重拍或手動確認——寧可多問一次，也不要記錯。"""
+    if not photo.has_medicine:
+        why = f"（{photo.issue}）" if photo.issue else ""
+        return False, f"照片裡看不到藥{why}，請把藥放在手心再拍一次。"
+    if photo.confidence < PHOTO_MIN_CONFIDENCE:
+        why = f"（{photo.issue}）" if photo.issue else ""
+        return False, f"照片不太清楚{why}，請在亮一點的地方再拍一次。"
+    if (dose_unit in COUNTABLE_UNITS and photo.count is not None and float(dose_amount).is_integer()
+            and photo.count != int(dose_amount)):
+        return False, (f"照片看到 {photo.count} {dose_unit}，但這次應該吃 {int(dose_amount)} {dose_unit}。\n"
+                       "請確認數量，再拍一次或手動按「已服用」。")
+    desc = f"（{photo.description}）" if photo.description else ""
+    return True, f"看到藥了{desc}，已記錄服藥 ✅"
