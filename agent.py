@@ -3,7 +3,7 @@ import json
 import os
 import re
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from google import genai
@@ -26,6 +26,7 @@ class ParseResult(BaseModel):
     times: list[str] = Field(default_factory=list, description="服用時間，24 小時制 HH:MM，可多個")
     repeat: str | None = Field(default=None, description="daily 每天 或 once 只有一次")
     start_date: str | None = Field(default=None, description="開始日期 YYYY-MM-DD")
+    days: int | None = Field(default=None, description="要吃幾天（例如「吃三天」「七天份」），沒說就留空")
 
 
 SYSTEM_PROMPT = """你是「用藥小管家」，幫使用者在 LINE 上管理用藥與保健品的助理。
@@ -120,16 +121,21 @@ def parse_message(text: str, draft: dict | None = None, feedback: list[str] | No
         response_schema=ParseResult,
         temperature=0,
     )
+    result = _generate(text, config, ParseResult)
+    if result.intent not in INTENTS:
+        result.intent = "other"
+    return result
+
+
+def _generate(contents, config: types.GenerateContentConfig, schema: type[BaseModel]):
+    """呼叫 Gemini 並轉成指定格式。模型忙碌（429/5xx）時自動重試；模型不能用（403/404）就換下一個備用模型。"""
     last_error = None
     client = _client()
     for model in _models():
         for attempt in range(3):
             try:
-                resp = client.models.generate_content(model=model, contents=text, config=config)
-                result = resp.parsed if isinstance(resp.parsed, ParseResult) else ParseResult.model_validate_json(resp.text)
-                if result.intent not in INTENTS:
-                    result.intent = "other"
-                return result
+                resp = client.models.generate_content(model=model, contents=contents, config=config)
+                return resp.parsed if isinstance(resp.parsed, schema) else schema.model_validate_json(resp.text)
             except errors.APIError as e:
                 last_error = e
                 if e.code in (429, 500, 503):
@@ -137,21 +143,91 @@ def parse_message(text: str, draft: dict | None = None, feedback: list[str] | No
                     time.sleep(2 ** attempt)  # 1、2、4 秒
                     continue
                 if e.code in (403, 404):
-                    # 這個模型不存在或不開放給你的帳號 → 不用重試，直接換下一個備用模型
                     print(f"[Gemini] {model} 無法使用（{e.code}），請從 .env 移除；改用下一個模型…")
                     break
                 raise
     raise RuntimeError(f"Gemini 暫時無法使用：{last_error}")
 
 
+# ---------- 藥袋照片辨識 ----------
+
+class MedItem(BaseModel):
+    name: str | None = Field(default=None, description="藥品名稱（優先用中文商品名或學名，不要包含劑量）")
+    dose_amount: float | None = Field(default=None, description="每次劑量數字")
+    dose_unit: str | None = Field(default=None, description="劑量單位：顆、錠、粒、包、毫升…")
+    kind: str | None = Field(default=None, description="drug 藥物 或 supplement 保健品")
+    times: list[str] = Field(default_factory=list, description="服用時間，24 小時制 HH:MM")
+    usage_text: str | None = Field(default=None, description="藥袋上用法的原文，例如「一日三次 飯後」")
+    days: int | None = Field(default=None, description="藥袋上的給藥天數（例如「21 天」「7 日份」），沒有就留空")
+
+
+class ImageResult(BaseModel):
+    is_medicine: bool = Field(description="照片是不是藥袋、藥盒或保健品標籤")
+    items: list[MedItem] = Field(default_factory=list, description="照片中每一種藥各一筆")
+    reason: str | None = Field(default=None, description="看不清楚或不是藥品時的原因")
+    dispense_date: str | None = Field(default=None, description="調劑日期或領藥日期，轉成西元 YYYY-MM-DD（民國年加 1911）")
+    has_personal_info: bool = Field(default=False, description="照片中是否看得到病人姓名、病歷號、身分證字號等個人資料")
+
+
+IMAGE_PROMPT = """你是「用藥小管家」，要從使用者拍的藥袋、藥盒或保健品標籤照片，讀出用藥資訊。
+只讀照片上「看得到」的內容，看不清楚的欄位留空（null），絕對不要猜藥名或劑量。
+不要輸出病人姓名、身分證字號、病歷號等個人資料。
+
+用法換算成服用時間（24 小時制）：
+- 一天一次、每日一次、QD：08:00（寫「睡前」則 22:00，寫「早餐後」08:00，「晚餐後」18:00）
+- 一天兩次、早晚、BID：08:00、20:00
+- 一天三次、三餐飯後、TID：08:00、12:00、18:00
+- 一天四次、QID：08:00、12:00、18:00、22:00
+- 睡前、HS：22:00
+- 需要時服用、必要時、PRN：沒有固定時間，times 留空
+藥袋上的「天數」「日份」填進 days（例如 21 天 → 21）。
+「調劑日期」「領藥日期」填進 dispense_date，民國年要加 1911（例如 115/09/25 → 2026-09-25）。
+一個藥袋通常只有一種藥；照片中有好幾種，就每一種各輸出一筆。
+照片中如果看得到病人姓名、病歷號或身分證字號，has_personal_info 填 true（但不要輸出這些內容）。"""
+
+
+def parse_image(image: bytes, mime_type: str = "image/jpeg") -> ImageResult:
+    """Generator：請 Gemini 看藥袋照片。照片只在這次呼叫中使用，不會存檔。"""
+    config = types.GenerateContentConfig(
+        system_instruction=IMAGE_PROMPT,
+        response_mime_type="application/json",
+        response_schema=ImageResult,
+        temperature=0,
+    )
+    contents = [types.Part.from_bytes(data=image, mime_type=mime_type), "請讀出這張照片裡的用藥資訊。"]
+    return _generate(contents, config, ImageResult)
+
+
 def missing_fields(draft: dict) -> list[str]:
     return [f for f in REQUIRED if not draft.get(f)]
 
 
+UNIT_ALIASES = {  # 藥袋上常見的英文單位 → 中文
+    "TAB": "錠", "TABS": "錠", "TABLET": "錠", "TABLETS": "錠", "T": "錠",
+    "CAP": "膠囊", "CAPS": "膠囊", "CAPSULE": "膠囊", "CAPSULES": "膠囊",
+    "PC": "顆", "PCS": "顆", "PILL": "顆", "PILLS": "顆",
+    "PKG": "包", "PACK": "包", "SACHET": "包", "BAG": "包",
+    "ML": "毫升", "CC": "毫升",
+}
+
+
+def normalize_unit(unit: str | None) -> str | None:
+    if not unit:
+        return unit
+    return UNIT_ALIASES.get(unit.strip().upper().rstrip("."), unit)
+
+
 def fill_defaults(draft: dict) -> dict:
-    today = datetime.now(TZ).date().isoformat()
+    today = datetime.now(TZ).date()
     draft.setdefault("repeat", None)
     draft.setdefault("start_date", None)
     draft["repeat"] = draft["repeat"] if draft["repeat"] in ("daily", "once") else "daily"
-    draft["start_date"] = draft["start_date"] or today
+    draft["start_date"] = draft["start_date"] or today.isoformat()
+    draft["dose_unit"] = normalize_unit(draft.get("dose_unit"))
+    # 療程天數 → 結束日期（吃完就不再提醒）
+    if draft["repeat"] == "daily" and draft.get("days") and int(draft["days"]) > 0:
+        start = date.fromisoformat(draft["start_date"])
+        draft["end_date"] = (start + timedelta(days=int(draft["days"]) - 1)).isoformat()
+    elif draft["repeat"] == "once":
+        draft.pop("end_date", None)
     return draft

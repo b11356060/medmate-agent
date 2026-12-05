@@ -258,7 +258,8 @@ def save_medication(line_user_id: str, draft: dict) -> Medication:
                 time_of_day=t,
                 repeat=draft["repeat"],
                 start_date=start,
-                end_date=start if draft["repeat"] == "once" else None,
+                end_date=start if draft["repeat"] == "once" else (
+                    date.fromisoformat(draft["end_date"]) if draft.get("end_date") else None),
             ))
         session.commit()
         session.refresh(med)
@@ -282,6 +283,7 @@ def find_medication(line_user_id: str, name: str | None = None) -> dict | None:
         return {
             "id": m.id, "name": m.name, "dose_amount": m.dose_amount, "dose_unit": m.dose_unit,
             "times": sorted(s.time_of_day for s in m.schedules if s.active),
+            "repeat": next((s.repeat for s in m.schedules if s.active), "daily"),
         }
 
 
@@ -297,9 +299,13 @@ def update_medication(med_id: int, changes: dict, today: date) -> dict:
         if changes.get("dose_unit"):
             med.dose_unit = changes["dose_unit"]
         if changes.get("times"):
+            old = next((s for s in med.schedules if s.active), None)
+            once = old is not None and old.repeat == "once"  # 原本只提醒一次 → 改時間後仍然只提醒一次
             for s in med.schedules:
                 s.active = False
-            new = [Schedule(medication_id=med.id, time_of_day=t, repeat="daily", start_date=today)
+            new = [Schedule(medication_id=med.id, time_of_day=t, repeat="once" if once else "daily",
+                            start_date=old.start_date if once else today,
+                            end_date=old.end_date if once else None)
                    for t in changes["times"]]
             session.add_all(new)
             session.flush()

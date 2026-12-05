@@ -16,10 +16,10 @@ from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from linebot.v3 import WebhookHandler
 from linebot.v3.messaging import (
-    ApiClient, Configuration, MessageAction, MessagingApi, QuickReply, QuickReplyItem,
+    ApiClient, Configuration, MessageAction, MessagingApi, MessagingApiBlob, QuickReply, QuickReplyItem,
     ReplyMessageRequest, ShowLoadingAnimationRequest, TextMessage,
 )
-from linebot.v3.webhooks import MessageEvent, PostbackEvent, TextMessageContent
+from linebot.v3.webhooks import ImageMessageContent, MessageEvent, PostbackEvent, TextMessageContent
 
 load_dotenv()  # 讀取 .env 裡的金鑰
 
@@ -53,6 +53,12 @@ app = FastAPI(lifespan=lifespan)
 DRAFTS: dict[str, dict] = {}
 DRAFT_TTL = 30 * 60  # 草稿 30 分鐘沒動就自動清除
 
+# 每位使用者最近一句「有提到時間」的話（判斷 11:40 是早上還是晚上用）
+LAST_TEXT: dict[str, str] = {}
+
+# 藥袋照片讀到好幾種藥時，還沒輪到確認的：{line_user_id: [草稿, ...]}
+IMAGE_QUEUE: dict[str, list[dict]] = {}
+
 # 每位使用者最後一次寫入的動作，5 分鐘內說「取消」可以撤銷
 LAST_ACTIONS: dict[str, dict] = {}
 UNDO_WINDOW = 5 * 60
@@ -79,6 +85,7 @@ HELP_REPLY = (
     "・葉黃素改成中午吃\n"
     "・不吃B群了\n"
     "・吃了（服藥打卡）\n"
+    "・📷 直接傳藥袋照片，自動建檔\n"
     "・今天要吃什麼？"
 )
 
@@ -148,7 +155,9 @@ def add_summary(d: dict, notes: list[str] | None = None) -> str:
         f"劑量：每次 {fmt_amount(d['dose_amount'])} {d['dose_unit']}",
         f"時間：{when} {'、'.join(sorted(d['times']))}",
     ]
-    if d["repeat"] == "daily":
+    if d["repeat"] == "daily" and d.get("end_date"):
+        lines.append(f"共 {d['days']} 天：{d['start_date']} 到 {d['end_date']}，吃完就不再提醒")
+    elif d["repeat"] == "daily":
         lines.append(f"從 {d['start_date']} 開始")
     for n in notes or []:
         lines.append(f"（{n}）")
@@ -163,7 +172,8 @@ def edit_summary(med: dict, changes: dict, notes: list[str] | None = None) -> st
         new_unit = changes.get("dose_unit") or med["dose_unit"]
         lines.append(f"劑量：{fmt_amount(med['dose_amount'])} {med['dose_unit']} → {fmt_amount(new_amount)} {new_unit}")
     if changes.get("times"):
-        lines.append(f"時間：{'、'.join(med['times'])} → 每天 {'、'.join(sorted(changes['times']))}")
+        when = "每天 " if med.get("repeat", "daily") == "daily" else "（只提醒一次）"
+        lines.append(f"時間：{'、'.join(med['times'])} → {when}{'、'.join(sorted(changes['times']))}")
     for n in notes or []:
         lines.append(f"（{n}）")
     lines.append("\n正確請按「確認」。")
@@ -193,21 +203,38 @@ def add_choices(data: dict) -> list[tuple[str, str]]:
     return [("確認", "確認"), (toggle, toggle), ("取消", "取消")]
 
 
-def advance_draft(event: MessageEvent, user_id: str, data: dict, notes: list[str] | None = None):
-    """新增草稿還缺欄位就追問；齊全了就列出來請使用者確認。"""
+def advance_draft(event: MessageEvent, user_id: str, data: dict, notes: list[str] | None = None,
+                  prefix: str = ""):
+    """新增草稿還缺欄位就追問；齊全了就列出來請使用者確認。prefix 會加在訊息最前面。"""
     missing = agent.missing_fields(data)
     if missing:
         set_pending(user_id, mode="add", data=data, awaiting_confirm=False)
-        reply(event, FIELD_QUESTIONS[missing[0]])
+        name = f"「{data['name']}」" if data.get("name") and missing[0] != "name" else ""
+        extra = "".join(f"\n（{n}）" for n in (notes or []) if not n.startswith("📷"))
+        # 從藥袋照片來的：多一個「略過這一項」按鈕
+        choices = [("略過這一項", "取消")] if user_id in IMAGE_QUEUE else None
+        reply(event, prefix + name + FIELD_QUESTIONS[missing[0]] + extra, choices=choices)
         return
     data = agent.fill_defaults(data)
     notes = list(notes or [])
+    notes += evaluator.check_time_passed(data, now_local(), LAST_TEXT.get(user_id, ""))  # Evaluator：時間是否已過
     same = db.find_medication(user_id, data["name"])
     if same and same["name"] == data["name"]:  # Evaluator：已經有同名的藥
         notes.append(f"⚠️ 你已經有「{same['name']}」{'、'.join(same['times'])}，確認後會再新增一筆；"
                      f"想改原本那筆請說「{same['name']}改成…」")
     set_pending(user_id, mode="add", data=data, awaiting_confirm=True)
-    reply(event, add_summary(data, notes), choices=add_choices(data))
+    reply(event, prefix + add_summary(data, notes), choices=add_choices(data))
+
+
+def next_from_queue(event: MessageEvent, user_id: str, prefix: str) -> bool:
+    """藥袋還有下一種藥要確認：接著顯示。回傳 True 代表已經回覆了。"""
+    queue = IMAGE_QUEUE.get(user_id)
+    if not queue:
+        IMAGE_QUEUE.pop(user_id, None)
+        return False
+    item = queue.pop(0)
+    advance_draft(event, user_id, item["data"], item["notes"], prefix=prefix + "\n\n" + item["title"] + "\n")
+    return True
 
 
 def remember(user_id: str, label: str, undo):
@@ -231,6 +258,8 @@ def do_confirm(event: MessageEvent, user_id: str, pending: dict):
     if pending["mode"] == "add":
         med = db.save_medication(user_id, pending["data"])
         remember(user_id, f"新增「{med.name}」", lambda: db.undo_add(med.id))
+        if next_from_queue(event, user_id, f"✅ 已記下「{med.name}」。"):
+            return
         reply(event, f"✅ 已記下「{med.name}」，時間到我會提醒你！\n想查詢可以問我「今天要吃什麼」。" + UNDO_HINT)
     elif pending["mode"] == "edit":
         med_id = pending["med"]["id"]
@@ -342,11 +371,56 @@ def handle_postback(event: PostbackEvent):
             reply(event, "這筆已經記錄過或過期了，不用再提醒囉。")
 
 
+@handler.add(MessageEvent, message=ImageMessageContent)
+def handle_image(event: MessageEvent):
+    """使用者傳照片：當成藥袋，請 Gemini 讀出用藥資訊，Evaluator 檢查後逐一請使用者確認。
+    照片只在記憶體中使用，處理完就丟掉，不存檔。"""
+    user_id = event.source.user_id
+    DRAFTS.pop(user_id, None)
+    IMAGE_QUEUE.pop(user_id, None)
+    show_loading(user_id)
+    try:
+        with ApiClient(configuration) as api_client:
+            image = bytes(MessagingApiBlob(api_client).get_message_content(event.message.id))
+        result = agent.parse_image(image)
+    except Exception as e:
+        print("藥袋辨識錯誤：", e)
+        reply(event, "照片暫時讀不了，請過一分鐘再傳一次 🙏")
+        return
+    finally:
+        image = None  # 不保留照片
+
+    items = [i for i in result.items if i.name] if result.is_medicine else []
+    if not items:
+        reason = f"（{result.reason}）" if result.reason else ""
+        reply(event, f"這張照片看不出藥名和用法{reason}。\n"
+                     "請拍清楚藥袋上「藥名」和「用法」的部分就好，不需要拍到姓名等個人資料。")
+        return
+
+    drafts = []
+    for n, item in enumerate(items, 1):
+        notes = evaluator.check_image_item(item)
+        data = {"name": item.name, "dose_amount": item.dose_amount, "dose_unit": agent.normalize_unit(item.dose_unit),
+                "kind": item.kind or "drug", "times": item.times, "repeat": "daily", "days": item.days}
+        data = {k: v for k, v in data.items() if v not in (None, [], "")}
+        notes += evaluator.check_course(data, result.dispense_date, today())  # 療程是否已結束
+        title = f"【藥袋第 {n}/{len(items)} 項】" if len(items) > 1 else ""
+        drafts.append({"data": data, "notes": notes, "title": title})
+    if result.has_personal_info:  # 保護個資：提醒下次只拍需要的部分
+        drafts[0]["notes"].append("🔒 照片裡拍到了姓名或病歷號，下次只拍「藥品名稱到用法」那一段就好")
+    first = drafts.pop(0)
+    IMAGE_QUEUE[user_id] = drafts
+    intro = f"從照片讀到 {len(items)} 種藥，我們一項一項確認。\n\n{first['title']}\n" if len(items) > 1 else ""
+    advance_draft(event, user_id, first["data"], first["notes"], prefix=intro)
+
+
 @handler.add(MessageEvent, message=TextMessageContent)
 def handle_text(event: MessageEvent):
     user_id = event.source.user_id
     text = event.message.text.strip()
     pending = get_pending(user_id)
+    if any(ch.isdigit() for ch in text) or any(w in text for w in evaluator.PERIODS):
+        LAST_TEXT[user_id] = text
 
     # 0. 服藥打卡的常見說法，直接處理，不用問 Gemini
     if text in TAKEN_WORDS and not (pending and pending["awaiting_confirm"]):
@@ -357,6 +431,9 @@ def handle_text(event: MessageEvent):
     if text in NO or text in UNDO_WORDS or text == "先不用":
         if pending:                 # 有還沒完成或等待確認的動作 → 取消它
             DRAFTS.pop(user_id, None)
+            if pending["mode"] == "add" and next_from_queue(event, user_id, "好的，這一項略過。"):
+                return
+            IMAGE_QUEUE.pop(user_id, None)
             reply(event, "好的，已取消，沒有做任何變更。")
         elif text in UNDO_WORDS:    # 只有明確說「取消／撤銷」才撤銷剛存的資料，避免「不用」誤觸
             try_undo(event, user_id)
@@ -370,8 +447,9 @@ def handle_text(event: MessageEvent):
         if pending["mode"] == "add" and text in (REPEAT_ONCE, REPEAT_DAILY):  # 切換每天／一次，不用問 Gemini
             data = dict(pending["data"])
             data["repeat"] = "once" if text == REPEAT_ONCE else "daily"
+            notes = evaluator.check_time_passed(data, now_local(), LAST_TEXT.get(user_id, ""))
             set_pending(user_id, mode="add", data=data, awaiting_confirm=True)
-            reply(event, add_summary(data), choices=add_choices(data))
+            reply(event, add_summary(data, notes), choices=add_choices(data))
             return
         # 其他回覆：新增草稿視為「修改內容」交給 Gemini 合併；修改／刪除則當成新的指令
 
