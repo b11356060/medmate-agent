@@ -10,7 +10,7 @@ from datetime import datetime
 from apscheduler.schedulers.background import BackgroundScheduler
 from linebot.v3.messaging import (
     ApiClient, ButtonsTemplate, Configuration, MessagingApi, PostbackAction, PushMessageRequest,
-    TemplateMessage,
+    TemplateMessage, TextMessage,
 )
 
 import db
@@ -20,6 +20,39 @@ REPEAT_MINUTES = int(os.getenv("REMINDER_REPEAT_MINUTES", "15"))  # 沒回應多
 SNOOZE_MINUTES = int(os.getenv("REMINDER_SNOOZE_MINUTES", "10"))  # 按「晚點提醒」延後幾分鐘
 
 _scheduler: BackgroundScheduler | None = None
+_names: dict[str, str] = {}
+
+
+def display_name(configuration: Configuration, user_id: str, fallback: str = "你的家人") -> str:
+    """查 LINE 顯示名稱（有快取）。對方沒有加好友或查詢失敗時用預設稱呼。"""
+    if user_id not in _names:
+        try:
+            with ApiClient(configuration) as api_client:
+                _names[user_id] = MessagingApi(api_client).get_profile(user_id).display_name
+        except Exception:
+            return fallback
+    return _names[user_id]
+
+
+def notify_caregivers(configuration: Configuration, missed: list[dict]):
+    """漏服時推播給綁定的家屬（同一位長輩、同一次檢查的漏服合併成一則）。"""
+    by_patient = defaultdict(list)
+    for info in missed:
+        by_patient[info["line_user_id"]].append(info)
+    for patient_id, items in by_patient.items():
+        caregivers = db.active_caregivers(patient_id)
+        if not caregivers:
+            continue
+        name = display_name(configuration, patient_id)
+        lines = [f"・{i['due_at']:%H:%M} {i['name']} {fmt_amount(i['dose_amount'])} {i['dose_unit']}" for i in items]
+        text = (f"⚠️ {name} 有藥超過 {int(db.LATE_LIMIT.total_seconds() // 60)} 分鐘還沒有服藥紀錄：\n"
+                + "\n".join(lines) + "\n\n可以打個電話關心一下。（用藥小管家自動通知）")
+        for cg in caregivers:
+            try:
+                push(configuration, cg, [TextMessage(text=text)])
+                print(f"[家屬通知] 已通知 {cg[:8]}… 關於 {patient_id[:8]}… 的漏服")
+            except Exception as e:
+                print("[家屬通知] 推播失敗：", e)
 
 
 def now_local() -> datetime:
@@ -70,7 +103,8 @@ def tick(configuration: Configuration):
         missed = db.mark_missed(now)
         for info in missed:
             print(f"[提醒] 漏服：{info['name']} {info['due_at']:%H:%M}")
-            # 第二階段：在這裡通知綁定的家屬
+        if missed:
+            notify_caregivers(configuration, missed)
     except Exception as e:
         print("[提醒] 排程錯誤：", e)
 

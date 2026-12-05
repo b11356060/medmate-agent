@@ -1,6 +1,8 @@
 """資料庫：用 SQLite 存使用者、藥物、服藥時間與服藥紀錄。
 整個資料庫就是專案資料夾裡的 medmate.db 一個檔案（已被 .gitignore 排除）。
 """
+import os
+import secrets
 from datetime import date, datetime, timedelta
 
 from sqlalchemy import (
@@ -67,6 +69,19 @@ class DoseLog(Base):
     schedule: Mapped[Schedule] = relationship()
 
 
+class Caregiver(Base):
+    """家屬綁定。狀態：invited 已產生邀請碼 → pending 家屬輸入了邀請碼，等長輩同意 → active 生效 → removed 解除。"""
+    __tablename__ = "caregivers"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    caregiver_line_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    invite_code: Mapped[str | None] = mapped_column(String, nullable=True)
+    invite_expires: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    status: Mapped[str] = mapped_column(String, default="invited")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    patient: Mapped[User] = relationship()
+
+
 def init_db():
     Base.metadata.create_all(engine)
     _migrate()
@@ -82,7 +97,8 @@ def _migrate():
 
 # ---------- 提醒與打卡 ----------
 
-LATE_LIMIT = timedelta(minutes=60)  # 超過服藥時間 60 分鐘還沒打卡 → 漏服
+# 超過服藥時間多久還沒打卡 → 漏服（並通知家屬）。測試時可以在 .env 設小一點，例如 5
+LATE_LIMIT = timedelta(minutes=int(os.getenv("MISSED_AFTER_MINUTES", "60")))
 
 
 def _log_info(log: DoseLog) -> dict:
@@ -392,3 +408,101 @@ def schedules_for_day(line_user_id: str, day: date) -> list[tuple[str, str, floa
         if start <= day and (end is None or end >= day)
     ]
     return sorted(result)
+
+
+# ---------- 家屬綁定 ----------
+
+INVITE_MINUTES = 30
+
+
+def create_invite(patient_line_id: str, now: datetime) -> str:
+    """長輩產生一組 6 位數邀請碼（30 分鐘內有效）。舊的未使用邀請碼作廢。"""
+    with Session(engine) as session:
+        user = get_or_create_user(session, patient_line_id)
+        for old in session.scalars(select(Caregiver).where(
+                Caregiver.patient_id == user.id, Caregiver.status == "invited")).all():
+            old.status = "removed"
+        while True:
+            code = f"{secrets.randbelow(1_000_000):06d}"
+            taken = session.scalar(select(Caregiver.id).where(
+                Caregiver.invite_code == code, Caregiver.status == "invited"))
+            if taken is None:
+                break
+        session.add(Caregiver(patient_id=user.id, invite_code=code,
+                              invite_expires=now + timedelta(minutes=INVITE_MINUTES)))
+        session.commit()
+        return code
+
+
+def claim_invite(code: str, caregiver_line_id: str, now: datetime) -> tuple[str, dict | None]:
+    """家屬輸入邀請碼。回傳 ("ok"|"invalid"|"expired"|"self"|"already", {"id", "patient_line_id"})。"""
+    with Session(engine) as session:
+        cg = session.scalar(select(Caregiver).where(Caregiver.invite_code == code, Caregiver.status == "invited"))
+        if cg is None:
+            return "invalid", None
+        if cg.invite_expires and cg.invite_expires < now:
+            cg.status = "removed"
+            session.commit()
+            return "expired", None
+        patient_line_id = cg.patient.line_user_id
+        if patient_line_id == caregiver_line_id:
+            return "self", None
+        dup = session.scalar(select(Caregiver.id).where(
+            Caregiver.patient_id == cg.patient_id, Caregiver.caregiver_line_id == caregiver_line_id,
+            Caregiver.status.in_(("pending", "active"))))
+        if dup is not None:
+            return "already", None
+        cg.caregiver_line_id, cg.status, cg.invite_code = caregiver_line_id, "pending", None
+        session.commit()
+        return "ok", {"id": cg.id, "patient_line_id": patient_line_id}
+
+
+def answer_caregiver(cg_id: int, patient_line_id: str, accept: bool) -> dict | None:
+    """長輩同意或拒絕。只有本人能回答，而且只能回答還在等待中的請求。"""
+    with Session(engine) as session:
+        cg = session.get(Caregiver, cg_id)
+        if cg is None or cg.status != "pending" or cg.patient.line_user_id != patient_line_id:
+            return None
+        cg.status = "active" if accept else "removed"
+        session.commit()
+        return {"id": cg.id, "caregiver_line_id": cg.caregiver_line_id}
+
+
+def active_caregivers(patient_line_id: str) -> list[str]:
+    with Session(engine) as session:
+        return list(session.scalars(
+            select(Caregiver.caregiver_line_id).join(User, Caregiver.patient_id == User.id)
+            .where(User.line_user_id == patient_line_id, Caregiver.status == "active")).all())
+
+
+def patients_of(caregiver_line_id: str) -> list[str]:
+    """這位家屬照顧的長輩（LINE ID）。"""
+    with Session(engine) as session:
+        return list(session.scalars(
+            select(User.line_user_id).join(Caregiver, Caregiver.patient_id == User.id)
+            .where(Caregiver.caregiver_line_id == caregiver_line_id, Caregiver.status == "active")).all())
+
+
+def remove_caregivers(patient_line_id: str) -> list[str]:
+    """長輩解除所有家屬，回傳被解除的家屬 LINE ID。"""
+    with Session(engine) as session:
+        rows = session.scalars(
+            select(Caregiver).join(User, Caregiver.patient_id == User.id)
+            .where(User.line_user_id == patient_line_id, Caregiver.status.in_(("active", "pending", "invited")))).all()
+        removed = [c.caregiver_line_id for c in rows if c.caregiver_line_id and c.status == "active"]
+        for c in rows:
+            c.status = "removed"
+        session.commit()
+        return removed
+
+
+def leave_as_caregiver(caregiver_line_id: str) -> list[str]:
+    """家屬自己退出，回傳原本照顧的長輩 LINE ID。"""
+    with Session(engine) as session:
+        rows = session.scalars(select(Caregiver).where(
+            Caregiver.caregiver_line_id == caregiver_line_id, Caregiver.status == "active")).all()
+        patients = [c.patient.line_user_id for c in rows]
+        for c in rows:
+            c.status = "removed"
+        session.commit()
+        return patients

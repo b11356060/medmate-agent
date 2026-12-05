@@ -8,6 +8,7 @@
     uvicorn main:app --reload --port 8000
 """
 import os
+import re
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -16,8 +17,8 @@ from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from linebot.v3 import WebhookHandler
 from linebot.v3.messaging import (
-    ApiClient, Configuration, MessageAction, MessagingApi, MessagingApiBlob, QuickReply, QuickReplyItem,
-    ReplyMessageRequest, ShowLoadingAnimationRequest, TextMessage,
+    ApiClient, ButtonsTemplate, Configuration, MessageAction, MessagingApi, MessagingApiBlob, PostbackAction,
+    QuickReply, QuickReplyItem, ReplyMessageRequest, ShowLoadingAnimationRequest, TemplateMessage, TextMessage,
 )
 from linebot.v3.webhooks import ImageMessageContent, MessageEvent, PostbackEvent, TextMessageContent
 
@@ -86,6 +87,7 @@ HELP_REPLY = (
     "・不吃B群了\n"
     "・吃了（服藥打卡）\n"
     "・📷 直接傳藥袋照片，自動建檔\n"
+    "・邀請家屬（漏吃藥時通知家人）\n"
     "・今天要吃什麼？"
 )
 
@@ -123,6 +125,20 @@ def reply(event: MessageEvent, text: str, confirm_buttons: bool = False,
             reply_token=event.reply_token,
             messages=[TextMessage(text=text, quick_reply=quick)],
         ))
+
+
+def reply_texts(event, texts: list[str]):
+    """一次回覆好幾則訊息（最多 5 則）。"""
+    with ApiClient(configuration) as api_client:
+        MessagingApi(api_client).reply_message(ReplyMessageRequest(
+            reply_token=event.reply_token, messages=[TextMessage(text=t) for t in texts[:5]]))
+
+
+def push_text(user_id: str, text: str):
+    try:
+        reminders.push(configuration, user_id, [TextMessage(text=text)])
+    except Exception as e:
+        print("推播失敗：", e)
 
 
 def show_loading(user_id: str):
@@ -279,6 +295,18 @@ def do_confirm(event: MessageEvent, user_id: str, pending: dict):
             reply(event, f"✅ 已記錄 {now:%H:%M} 服用：\n" + "\n".join(names) + UNDO_HINT)
         else:
             reply(event, "這幾筆剛剛已經記錄過了，請不要重複服用。")
+    elif pending["mode"] == "unbind":
+        removed = db.remove_caregivers(user_id)
+        me = reminders.display_name(configuration, user_id)
+        for cg in removed:
+            push_text(cg, f"{me} 已解除家屬綁定，之後不會再收到 {me} 的服藥通知。")
+        reply(event, "✅ 已解除所有家屬，他們不會再收到你的服藥通知。" if removed else "目前沒有綁定的家屬。")
+    elif pending["mode"] == "leave":
+        patients = db.leave_as_caregiver(user_id)
+        me = reminders.display_name(configuration, user_id)
+        for p in patients:
+            push_text(p, f"{me} 已不再是你的家屬聯絡人。")
+        reply(event, "✅ 已退出，你不會再收到對方的服藥通知。" if patients else "你目前沒有在關心任何人。")
     elif pending["mode"] == "delete":
         med_id = pending["med"]["id"]
         schedule_ids = db.deactivate_medication(med_id)
@@ -346,6 +374,84 @@ def handle_taken(event: MessageEvent, user_id: str, name: str | None = None, con
                  "可以問我「今天要吃什麼」看看今天的安排。")
 
 
+# ---------- 家屬綁定 ----------
+
+INVITE_WORDS = {"邀請家屬", "綁定家屬", "新增家屬", "加家屬", "家屬綁定"}
+LIST_WORDS = {"我的家屬", "家屬", "家屬名單"}
+UNBIND_WORDS = {"解除家屬", "移除家屬", "刪除家屬"}
+LEAVE_WORDS = {"解除綁定", "退出家屬", "不當家屬了", "取消關心"}
+CODE_RE = re.compile(r"^(?:綁定|绑定)?\s*(\d{6})$")
+LATE_MIN = int(db.LATE_LIMIT.total_seconds() // 60)
+
+
+def handle_family(event: MessageEvent, user_id: str, text: str) -> bool:
+    """家屬相關的指令，全部用規則處理（不問 Gemini）。有處理回傳 True。"""
+    if text in INVITE_WORDS:
+        code = db.create_invite(user_id, now_local())
+        reply_texts(event, [
+            "👨‍👩‍👧 邀請家屬\n請家屬先加「用藥小管家」好友，再把下一則訊息原封不動傳給我（30 分鐘內有效）。\n\n"
+            f"綁定後，你超過 {LATE_MIN} 分鐘沒有服藥紀錄時，家屬會收到 LINE 通知；"
+            "你隨時可以說「解除家屬」取消。",
+            f"綁定 {code}",
+        ])
+        return True
+
+    m = CODE_RE.match(text)
+    if m:
+        status, info = db.claim_invite(m.group(1), user_id, now_local())
+        if status == "ok":
+            me = reminders.display_name(configuration, user_id, "一位家人")
+            elder = reminders.display_name(configuration, info["patient_line_id"], "對方")
+            try:
+                reminders.push(configuration, info["patient_line_id"], [TemplateMessage(
+                    alt_text=f"{me} 想成為你的家屬聯絡人",
+                    template=ButtonsTemplate(
+                        text=f"「{me}」想成為你的家屬聯絡人。\n同意後，你漏吃藥時對方會收到 LINE 通知。"[:160],
+                        actions=[
+                            PostbackAction(label="同意", data=f"care_accept:{info['id']}", display_text="同意"),
+                            PostbackAction(label="拒絕", data=f"care_reject:{info['id']}", display_text="拒絕"),
+                        ]),
+                )])
+            except Exception as e:
+                print("推播失敗：", e)
+            reply(event, f"已送出，等「{elder}」按下「同意」就完成綁定 👍")
+        else:
+            reply(event, {
+                "invalid": "邀請碼不正確，請確認是 6 位數字。",
+                "expired": "邀請碼已經過期了（30 分鐘），請對方重新說「邀請家屬」。",
+                "self": "不能綁定自己喔 😄",
+                "already": "你已經是對方的家屬聯絡人了。",
+            }[status])
+        return True
+
+    if text in LIST_WORDS:
+        mine = [reminders.display_name(configuration, c, "（名稱未知）") for c in db.active_caregivers(user_id)]
+        caring = [reminders.display_name(configuration, p, "（名稱未知）") for p in db.patients_of(user_id)]
+        lines = []
+        lines.append(f"你的家屬：{'、'.join(mine)}" if mine else "你目前沒有綁定家屬。說「邀請家屬」可以開始設定。")
+        if caring:
+            lines.append(f"你正在關心：{'、'.join(caring)}")
+        reply(event, "\n".join(lines))
+        return True
+
+    if text in UNBIND_WORDS:
+        if not db.active_caregivers(user_id):
+            reply(event, "你目前沒有綁定家屬。")
+            return True
+        set_pending(user_id, mode="unbind", data={}, awaiting_confirm=True)
+        reply(event, "確定要解除所有家屬嗎？解除後他們不會再收到你的服藥通知。", confirm_buttons=True)
+        return True
+
+    if text in LEAVE_WORDS:
+        if not db.patients_of(user_id):
+            reply(event, "你目前沒有在關心任何人。")
+            return True
+        set_pending(user_id, mode="leave", data={}, awaiting_confirm=True)
+        reply(event, "確定不再接收對方的服藥通知嗎？", confirm_buttons=True)
+        return True
+    return False
+
+
 @handler.add(PostbackEvent)
 def handle_postback(event: PostbackEvent):
     """提醒訊息上的按鈕：taken:<紀錄編號> 已服用、snooze:<紀錄編號> 晚點提醒。"""
@@ -354,6 +460,21 @@ def handle_postback(event: PostbackEvent):
     if not log_id.isdigit():
         return
     now = now_local()
+    if action in ("care_accept", "care_reject"):  # 長輩回答家屬綁定請求
+        info = db.answer_caregiver(int(log_id), user_id, accept=action == "care_accept")
+        if info is None:
+            reply(event, "這個請求已經處理過或失效了。")
+            return
+        cg_name = reminders.display_name(configuration, info["caregiver_line_id"], "對方")
+        me = reminders.display_name(configuration, user_id, "對方")
+        if action == "care_accept":
+            reply(event, f"✅ 已綁定「{cg_name}」。之後你超過 {LATE_MIN} 分鐘沒有服藥紀錄，對方會收到通知。\n"
+                         "說「解除家屬」可以隨時取消。")
+            push_text(info["caregiver_line_id"], f"✅ {me} 已同意！之後 {me} 漏吃藥時，你會收到 LINE 通知。")
+        else:
+            reply(event, "好的，已拒絕。")
+            push_text(info["caregiver_line_id"], f"{me} 沒有同意綁定。")
+        return
     if action == "taken":
         status, info = db.take_dose(int(log_id), user_id, now)
         if status == "ok":
@@ -425,6 +546,9 @@ def handle_text(event: MessageEvent):
     # 0. 服藥打卡的常見說法，直接處理，不用問 Gemini
     if text in TAKEN_WORDS and not (pending and pending["awaiting_confirm"]):
         handle_taken(event, user_id)
+        return
+    # 0b. 家屬綁定相關指令
+    if not (pending and pending["awaiting_confirm"]) and handle_family(event, user_id, text):
         return
 
     # 1. 正在等使用者確認：先處理「確認／取消」，不用問 Gemini
